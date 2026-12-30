@@ -304,64 +304,148 @@ pub fn DateTime.parse_rfc3339(input: str) -> Option<DateTime> {
 // ---------------------------------------------------------------------------
 
 priv fn month_from_name(word: [u8]) -> Option<u8> {
-    if word.len() < 3 { return .None }
-    let low = ascii_lower_from_bytes(word)
-    match low {
-        "jan" | "january" => .Some(1u8),
-        "feb" | "february" => .Some(2u8),
-        "mar" | "march" => .Some(3u8),
-        "apr" | "april" => .Some(4u8),
-        "may" => .Some(5u8),
-        "jun" | "june" => .Some(6u8),
-        "jul" | "july" => .Some(7u8),
-        "aug" | "august" => .Some(8u8),
-        "sep" | "sept" | "september" => .Some(9u8),
-        "oct" | "october" => .Some(10u8),
-        "nov" | "november" => .Some(11u8),
-        "dec" | "december" => .Some(12u8),
-        _ => .None,
+    let n = word.len()
+    if n < 3 || n > 9 { return .None }
+    let c0 = ascii_lower_byte(word[0])
+    if n == 3 {
+        let c1 = ascii_lower_byte(word[1])
+        let c2 = ascii_lower_byte(word[2])
+        if c0 == 'j' {
+            if c1 == 'a' && c2 == 'n' { return .Some(1u8) }
+            if c1 == 'u' && c2 == 'n' { return .Some(6u8) }
+            if c1 == 'u' && c2 == 'l' { return .Some(7u8) }
+        } else if c0 == 'f' && c1 == 'e' && c2 == 'b' {
+            return .Some(2u8)
+        } else if c0 == 'm' && c1 == 'a' {
+            if c2 == 'r' { return .Some(3u8) }
+            if c2 == 'y' { return .Some(5u8) }
+        } else if c0 == 'a' {
+            if c1 == 'p' && c2 == 'r' { return .Some(4u8) }
+            if c1 == 'u' && c2 == 'g' { return .Some(8u8) }
+        } else if c0 == 's' && c1 == 'e' && c2 == 'p' {
+            return .Some(9u8)
+        } else if c0 == 'o' && c1 == 'c' && c2 == 't' {
+            return .Some(10u8)
+        } else if c0 == 'n' && c1 == 'o' && c2 == 'v' {
+            return .Some(11u8)
+        } else if c0 == 'd' && c1 == 'e' && c2 == 'c' {
+            return .Some(12u8)
+        }
+        return .None
     }
+    if c0 == 'j' {
+        if bytes_eq_ci_lower(word, "january") { return .Some(1u8) }
+        if bytes_eq_ci_lower(word, "june") { return .Some(6u8) }
+        if bytes_eq_ci_lower(word, "july") { return .Some(7u8) }
+    } else if c0 == 'f' && bytes_eq_ci_lower(word, "february") {
+        return .Some(2u8)
+    } else if c0 == 'm' && bytes_eq_ci_lower(word, "march") {
+        return .Some(3u8)
+    } else if c0 == 'a' {
+        if bytes_eq_ci_lower(word, "april") { return .Some(4u8) }
+        if bytes_eq_ci_lower(word, "august") { return .Some(8u8) }
+    } else if c0 == 's' && (bytes_eq_ci_lower(word, "sept") || bytes_eq_ci_lower(word, "september")) {
+        return .Some(9u8)
+    } else if c0 == 'o' && bytes_eq_ci_lower(word, "october") {
+        return .Some(10u8)
+    } else if c0 == 'n' && bytes_eq_ci_lower(word, "november") {
+        return .Some(11u8)
+    } else if c0 == 'd' && bytes_eq_ci_lower(word, "december") {
+        return .Some(12u8)
+    }
+    .None
 }
 
 priv fn is_dow_word(word: [u8]) -> bool {
-    let low = ascii_lower_from_bytes(word)
-    match low {
-        "sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat"
-            | "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" => true,
-        _ => false,
+    let n = word.len()
+    if n == 3 {
+        let c0 = ascii_lower_byte(word[0])
+        if c0 == 's' {
+            return bytes_eq_ci_lower(word, "sun") || bytes_eq_ci_lower(word, "sat")
+        }
+        if c0 == 'm' { return bytes_eq_ci_lower(word, "mon") }
+        if c0 == 't' { return bytes_eq_ci_lower(word, "tue") || bytes_eq_ci_lower(word, "thu") }
+        if c0 == 'w' { return bytes_eq_ci_lower(word, "wed") }
+        if c0 == 'f' { return bytes_eq_ci_lower(word, "fri") }
+        return false
     }
+    if n >= 6 && n <= 9 {
+        return bytes_eq_ci_lower(word, "sunday")
+            || bytes_eq_ci_lower(word, "monday")
+            || bytes_eq_ci_lower(word, "tuesday")
+            || bytes_eq_ci_lower(word, "wednesday")
+            || bytes_eq_ci_lower(word, "thursday")
+            || bytes_eq_ci_lower(word, "friday")
+            || bytes_eq_ci_lower(word, "saturday")
+    }
+    false
 }
 
 /// Maps named RFC 5322 / legacy / regional timezone abbreviations (including UTC, GMT, BRT, BRST, etc.)
 /// to `(tz_before_gmt, tz_hour, tz_minute)`.
 priv fn named_tz_offset(word: [u8]) -> Option<(bool, u8, u8)> {
-    let low = ascii_lower_from_bytes(word)
-    match low {
-        "utc" | "gmt" | "ut" | "z" | "wet" => .Some((false, 0u8, 0u8)),
-        "edt" | "ast" | "clt" => .Some((true, 4u8, 0u8)),
-        "est" | "cdt" | "cot" | "pet" => .Some((true, 5u8, 0u8)),
-        "cst" | "mdt" => .Some((true, 6u8, 0u8)),
-        "mst" | "pdt" => .Some((true, 7u8, 0u8)),
-        "pst" | "akdt" => .Some((true, 8u8, 0u8)),
-        "akst" => .Some((true, 9u8, 0u8)),
-        "hst" => .Some((true, 10u8, 0u8)),
-        "brt" | "art" | "adt" | "clst" | "uyt" => .Some((true, 3u8, 0u8)),
-        "brst" | "uyst" => .Some((true, 2u8, 0u8)),
-        "nst" => .Some((true, 3u8, 30u8)),
-        "ndt" => .Some((true, 2u8, 30u8)),
-        "cet" | "west" | "bst" | "wat" => .Some((false, 1u8, 0u8)),
-        "cest" | "eet" | "sast" | "cat" => .Some((false, 2u8, 0u8)),
-        "eest" | "msk" | "eat" | "trt" => .Some((false, 3u8, 0u8)),
-        "ist" => .Some((false, 5u8, 30u8)),
-        "jst" | "kst" => .Some((false, 9u8, 0u8)),
-        "aest" => .Some((false, 10u8, 0u8)),
-        "aedt" => .Some((false, 11u8, 0u8)),
-        "nzst" => .Some((false, 12u8, 0u8)),
-        "nzdt" => .Some((false, 13u8, 0u8)),
-        _ => .None,
+    let n = word.len()
+    if n == 0 || n > 4 { return .None }
+    if n == 1 {
+        return if ascii_lower_byte(word[0]) == 'z' { .Some((false, 0u8, 0u8)) } else { .None }
     }
+    if n == 2 {
+        return if bytes_eq_ci_lower(word, "ut") { .Some((false, 0u8, 0u8)) } else { .None }
+    }
+    if n == 3 {
+        if bytes_eq_ci_lower(word, "utc") || bytes_eq_ci_lower(word, "gmt") || bytes_eq_ci_lower(word, "wet") {
+            return .Some((false, 0u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "edt") || bytes_eq_ci_lower(word, "ast") || bytes_eq_ci_lower(word, "clt") {
+            return .Some((true, 4u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "est") || bytes_eq_ci_lower(word, "cdt") || bytes_eq_ci_lower(word, "cot") || bytes_eq_ci_lower(word, "pet") {
+            return .Some((true, 5u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "cst") || bytes_eq_ci_lower(word, "mdt") {
+            return .Some((true, 6u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "mst") || bytes_eq_ci_lower(word, "pdt") {
+            return .Some((true, 7u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "pst") { return .Some((true, 8u8, 0u8)) }
+        if bytes_eq_ci_lower(word, "hst") { return .Some((true, 10u8, 0u8)) }
+        if bytes_eq_ci_lower(word, "brt") || bytes_eq_ci_lower(word, "art") || bytes_eq_ci_lower(word, "adt") || bytes_eq_ci_lower(word, "uyt") {
+            return .Some((true, 3u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "nst") { return .Some((true, 3u8, 30u8)) }
+        if bytes_eq_ci_lower(word, "ndt") { return .Some((true, 2u8, 30u8)) }
+        if bytes_eq_ci_lower(word, "cet") || bytes_eq_ci_lower(word, "bst") || bytes_eq_ci_lower(word, "wat") {
+            return .Some((false, 1u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "eet") || bytes_eq_ci_lower(word, "cat") {
+            return .Some((false, 2u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "msk") || bytes_eq_ci_lower(word, "eat") || bytes_eq_ci_lower(word, "trt") {
+            return .Some((false, 3u8, 0u8))
+        }
+        if bytes_eq_ci_lower(word, "ist") { return .Some((false, 5u8, 30u8)) }
+        if bytes_eq_ci_lower(word, "jst") || bytes_eq_ci_lower(word, "kst") {
+            return .Some((false, 9u8, 0u8))
+        }
+        return .None
+    }
+    // n == 4
+    if bytes_eq_ci_lower(word, "akdt") { return .Some((true, 8u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "akst") { return .Some((true, 9u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "clst") { return .Some((true, 3u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "brst") || bytes_eq_ci_lower(word, "uyst") { return .Some((true, 2u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "west") { return .Some((false, 1u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "cest") || bytes_eq_ci_lower(word, "sast") { return .Some((false, 2u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "eest") { return .Some((false, 3u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "aest") { return .Some((false, 10u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "aedt") { return .Some((false, 11u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "nzst") { return .Some((false, 12u8, 0u8)) }
+    if bytes_eq_ci_lower(word, "nzdt") { return .Some((false, 13u8, 0u8)) }
+    .None
 }
 
+@inline
 priv fn parse_u32_digits(bytes: [u8]) -> Option<u32> {
     if bytes.is_empty() || bytes.len() > 6 { return .None }
     let val: u32 = 0u32
@@ -374,37 +458,38 @@ priv fn parse_u32_digits(bytes: [u8]) -> Option<u32> {
 
 priv fn parse_numeric_tz(tok: [u8]) -> Option<(bool, u8, u8)> {
     let n = tok.len()
-    if n < 2 { return .None }
+    if n < 2 || n > 6 { return .None }
     let sign = tok[0]
     if sign != '+' && sign != '-' { return .None }
     let neg = sign == '-'
-    // Collect digits (skip optional ':' in +HH:MM)
-    let digits: Vec<u8> = []
+    // Collect up to 4 digits on the stack (skip optional ':' in +HH:MM)
+    let digits: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let dn: u64 = 0
     for i in 1..n {
         let c = tok[i]
         if c >= '0' && c <= '9' {
-            digits.push(c)
+            if dn >= 4 { return .None }
+            digits[dn] = c - '0'
+            dn += 1
         } else if c == ':' && i == 3 {
             // allow +HH:MM
         } else {
             return .None
         }
     }
-    let dn = digits.len()
     if dn == 4 {
-        let hh = (digits[0] - '0') * 10u8 + (digits[1] - '0')
-        let mm = (digits[2] - '0') * 10u8 + (digits[3] - '0')
+        let hh = digits[0] * 10u8 + digits[1]
+        let mm = digits[2] * 10u8 + digits[3]
         .Some((neg, hh % 24u8, mm % 60u8))
     } else if dn == 3 {
-        let hh = digits[0] - '0'
-        let mm = (digits[1] - '0') * 10u8 + (digits[2] - '0')
+        let hh = digits[0]
+        let mm = digits[1] * 10u8 + digits[2]
         .Some((neg, hh % 24u8, mm % 60u8))
     } else if dn == 2 {
-        let hh = (digits[0] - '0') * 10u8 + (digits[1] - '0')
+        let hh = digits[0] * 10u8 + digits[1]
         .Some((neg, hh % 24u8, 0u8))
     } else if dn == 1 {
-        let hh = digits[0] - '0'
-        .Some((neg, hh % 24u8, 0u8))
+        .Some((neg, digits[0] % 24u8, 0u8))
     } else {
         .None
     }
@@ -413,6 +498,7 @@ priv fn parse_numeric_tz(tok: [u8]) -> Option<(bool, u8, u8)> {
 priv fn parse_hms_token(tok: [u8]) -> Option<(u8, u8, u8)> {
     // Expects HH:MM or HH:MM:SS (1 or 2 digits per component)
     let n = tok.len()
+    if n < 3 || n > 8 { return .None }
     let c1: Option<u64> = .None
     let c2: Option<u64> = .None
     for i in 0..n {
@@ -443,18 +529,19 @@ priv fn parse_hms_token(tok: [u8]) -> Option<(u8, u8, u8)> {
     .Some((h_val.to_u8(), m_val.to_u8(), s_val.to_u8()))
 }
 
-/// Strips RFC 5322 comments and splits an RFC 5322 date slice into tokens (stopping at field end).
-/// A `;` resets earlier tokens (handling `Received`-style trailers).
-priv fn tokenize_date_bytes(raw: [u8]) -> Vec<Vec<u8>> {
-    let lim = first_field_end(raw)
-    let tokens: Vec<Vec<u8>> = []
+/// Zero-allocation RFC 5322 / 2822 / 822 & legacy date parser on a pre-bounded field slice.
+priv fn parse_date_bytes_bounded(raw: [u8]) -> Option<DateTime> {
+    let lim = raw.len()
+    let starts: [u64; 16] = [0; 16]
+    let ends: [u64; 16] = [0; 16]
+    let tok_len: u64 = 0
     let i: u64 = 0
     while i < lim {
         let b = raw[i]
         if is_ascii_ws(b) || b == ',' {
             i += 1
         } else if b == ';' {
-            tokens.clear()
+            tok_len = 0
             i += 1
         } else if b == '(' {
             // Skip nested comments
@@ -475,45 +562,36 @@ priv fn tokenize_date_bytes(raw: [u8]) -> Vec<Vec<u8>> {
                 }
             }
         } else {
-            let tok: Vec<u8> = []
-            // Handle '+' or '-' starting a numeric timezone token
+            let s = i
             if b == '+' || b == '-' {
-                tok.push(b)
                 i += 1
                 while i < lim && !is_ascii_ws(raw[i]) && raw[i] != ',' && raw[i] != '(' && raw[i] != ';' {
-                    tok.push(raw[i])
                     i += 1
                 }
-                tokens.push(move tok)
             } else {
                 while i < lim && !is_ascii_ws(raw[i]) && raw[i] != ',' && raw[i] != '(' && raw[i] != ';' {
-                    // Break before '+' or '-' inside token if we already collected digits/letters
-                    if (raw[i] == '+' || raw[i] == '-') && !tok.is_empty() {
+                    if (raw[i] == '+' || raw[i] == '-') && i > s {
                         break
                     }
-                    tok.push(raw[i])
                     i += 1
                 }
-                if !tok.is_empty() {
-                    tokens.push(move tok)
-                }
+            }
+            if i > s && tok_len < 16 {
+                starts[tok_len] = s
+                ends[tok_len] = i
+                tok_len += 1
             }
         }
     }
-    tokens
-}
 
-/// Parses an RFC 5322 / 2822 / 822 or legacy date byte slice into a [[DateTime]].
-pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
-    let tokens = tokenize_date_bytes(raw)
-    if tokens.len() < 4 { return .None }
+    if tok_len < 4 { return .None }
 
     let idx: u64 = 0
     // Skip optional day-of-week name
-    if is_dow_word(tokens[idx].view_of()) {
+    if is_dow_word(raw[starts[idx]..ends[idx]]) {
         idx += 1
     }
-    if idx + 3 >= tokens.len() { return .None }
+    if idx + 3 >= tok_len { return .None }
 
     let day_opt: Option<u32> = .None
     let month_opt: Option<u8> = .None
@@ -528,11 +606,11 @@ pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
     let has_tz = false
 
     // Detect legacy ctime/asctime layout: Month Day HH:MM:SS [TZ] Year
-    if month_from_name(tokens[idx].view_of()) is .Some(m0) {
+    if month_from_name(raw[starts[idx]..ends[idx]]) is .Some(m0) {
         month_opt = .Some(m0)
         idx += 1
-        if idx < tokens.len() {
-            if parse_u32_digits(tokens[idx].view_of()) is .Some(d0) {
+        if idx < tok_len {
+            if parse_u32_digits(raw[starts[idx]..ends[idx]]) is .Some(d0) {
                 day_opt = .Some(d0)
                 idx += 1
             }
@@ -540,16 +618,16 @@ pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
     }
 
     // Scan remaining tokens in flexible order
-    let i = idx
-    while i < tokens.len() {
-        let tok = tokens[i].view_of()
+    let ti = idx
+    while ti < tok_len {
+        let tok = raw[starts[ti]..ends[ti]]
         if !has_time {
             if parse_hms_token(tok) is .Some((h, mn, s)) {
                 hour = h
                 minute = mn
                 second = s
                 has_time = true
-                i += 1
+                ti += 1
                 continue
             }
         }
@@ -559,7 +637,7 @@ pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
                 tz_hour = th
                 tz_minute = tm
                 has_tz = true
-                i += 1
+                ti += 1
                 continue
             }
             if has_time {
@@ -568,7 +646,7 @@ pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
                     tz_hour = th
                     tz_minute = tm
                     has_tz = true
-                    i += 1
+                    ti += 1
                     continue
                 }
             }
@@ -576,7 +654,7 @@ pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
         if month_opt is .None {
             if month_from_name(tok) is .Some(m) {
                 month_opt = .Some(m)
-                i += 1
+                ti += 1
                 continue
             }
         }
@@ -587,23 +665,23 @@ pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
                 month_opt = .Some(num.to_u8())
             } else if year_opt is .None {
                 year_opt = .Some(num)
-            } else if !has_time && i + 2 < tokens.len() {
+            } else if !has_time && ti + 2 < tok_len {
                 // Space-separated time fallback like "4 8 15 16 23 42"
-                if parse_u32_digits(tokens[i + 1].view_of()) is .Some(mn)
-                    && parse_u32_digits(tokens[i + 2].view_of()) is .Some(sc)
+                if parse_u32_digits(raw[starts[ti + 1]..ends[ti + 1]]) is .Some(mn)
+                    && parse_u32_digits(raw[starts[ti + 2]..ends[ti + 2]]) is .Some(sc)
                 {
                     if num <= 255u32 && mn <= 255u32 && sc <= 255u32 {
                         hour = num.to_u8()
                         minute = mn.to_u8()
                         second = sc.to_u8()
                         has_time = true
-                        i += 3
+                        ti += 3
                         continue
                     }
                 }
             }
         }
-        i += 1
+        ti += 1
     }
 
     let .Some(day_u32) = day_opt else { return .None }
@@ -626,6 +704,12 @@ pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
         tz_hour,
         tz_minute,
     })
+}
+
+/// Parses an RFC 5322 / 2822 / 822 or legacy date byte slice into a [[DateTime]].
+pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
+    let lim = first_field_end(raw)
+    parse_date_bytes_bounded(raw[0..lim])
 }
 
 /// Parses an RFC 5322 / 2822 / 822 date string into a [[DateTime]].

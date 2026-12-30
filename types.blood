@@ -282,7 +282,7 @@ pub fn AddressList.first(list: AddressList) -> Option<Mailbox> {
 
 /// Flattens all mailboxes across standalone entries and groups in document order.
 pub fn AddressList.mailboxes(list: AddressList) -> Vec<Mailbox> {
-    let out: Vec<Mailbox> = []
+    let out: Vec<Mailbox> = Vec.with_capacity(list.items.len())
     for item in list.items {
         match item {
             .Mailbox(m) => out.push(m.clone()),
@@ -321,13 +321,14 @@ pub struct ContentType {
 
 /// Look up a parameter by name (ASCII case-insensitive), returning the last matching value.
 pub fn ContentType.param(ct: ContentType, key: str) -> Option<str> {
-    let found: Option<str> = .None
-    for p in ct.params {
-        if str_eq_ignore_case(p.name, key) {
-            found = .Some(p.value.clone())
+    let i = ct.params.len()
+    while i > 0 {
+        i -= 1
+        if str_eq_ignore_case(ct.params[i].name, key) {
+            return .Some(ct.params[i].value.clone())
         }
     }
-    found
+    .None
 }
 
 pub fn ContentType.charset(ct: ContentType) -> Option<str> {
@@ -357,8 +358,9 @@ pub fn ContentType.is_text(ct: ContentType) -> bool {
 /// Returns `"type/subtype"` if subtype is present, else `"type"`.
 pub fn ContentType.mime_type(ct: ContentType) -> str {
     if ct.subtype is .Some(sub) {
-        let out = ct.ctype.clone()
-        out.push("/")
+        let out = std.text.with_capacity(ct.ctype.len() + 1 + sub.len())
+        out.push(ct.ctype)
+        std.text.push_byte(mut out, '/')
         out.push(sub)
         out
     } else {
@@ -593,9 +595,11 @@ priv fn ascii_upper_byte(b: u8) -> u8 {
     if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
 }
 
+@inline
 priv fn bytes_eq_ignore_case(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0..n {
         if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
             return false
         }
@@ -603,26 +607,37 @@ priv fn bytes_eq_ignore_case(a: [u8], b: [u8]) -> bool {
     true
 }
 
-priv fn bytes_eq_literal(a: [u8], lit: str) -> bool {
-    let lb: [u8] = lit
-    if a.len() != lb.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != lb[i] { return false }
+@inline
+priv fn bytes_eq_ci_lower(a: [u8], lower_lit: str) -> bool {
+    let lb: [u8] = lower_lit
+    let n = lb.len()
+    if a.len() != n { return false }
+    for i in 0..n {
+        let c = a[i]
+        let lo = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lo != lb[i] { return false }
     }
     true
 }
 
-priv fn bytes_eq_ignore_case_str(a: [u8], lit: str) -> bool {
+@inline
+priv fn bytes_eq_literal(a: [u8], lit: str) -> bool {
     let lb: [u8] = lit
-    bytes_eq_ignore_case(a, lb)
+    std.bytes.eq(a, lb)
 }
 
+@inline
+priv fn bytes_eq_ignore_case_str(a: [u8], lit: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(a, 0, a.len(), lit)
+}
+
+@inline
 priv fn str_eq_ignore_case(a: str, b: str) -> bool {
     let ab: [u8] = a
-    let bb: [u8] = b
-    bytes_eq_ignore_case(ab, bb)
+    std.bytes.eq_ignore_ascii_case(ab, 0, ab.len(), b)
 }
 
+@inline
 priv fn trim_fws_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
     let lim = if end <= data.len() { end } else { data.len() }
     let s = if start <= lim { start } else { lim }
@@ -636,6 +651,7 @@ priv fn trim_fws_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
     (s, e)
 }
 
+@inline
 priv fn trim_blank_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
     let lim = if end <= data.len() { end } else { data.len() }
     let s = if start <= lim { start } else { lim }
@@ -649,15 +665,18 @@ priv fn trim_blank_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
     (s, e)
 }
 
+@inline
 priv fn hex_val(b: u8) -> Option<u8> {
-    if b >= '0' && b <= '9' {
-        .Some(b - '0')
-    } else if b >= 'a' && b <= 'f' {
-        .Some(b - 'a' + 10u8)
-    } else if b >= 'A' && b <= 'F' {
-        .Some(b - 'A' + 10u8)
-    } else {
-        .None
+    let v = std.enc.HEX_VALUES[b.to_u64()]
+    if v < 16u8 { .Some(v) } else { .None }
+}
+
+@inline
+priv fn push_ascii_slice(mut out: str, ascii: [u8]) {
+    if (try std.text.push_utf8(mut out, ascii)) is .Err(_) {
+        for b in ascii {
+            if b < 0x80u8 { std.text.push_byte(mut out, b) }
+        }
     }
 }
 
@@ -666,8 +685,7 @@ priv fn hex_val(b: u8) -> Option<u8> {
 priv fn push_utf8_lossy(mut out: str, bytes: [u8]) -> bool {
     if bytes.is_empty() { return false }
     // Fast path: if the whole slice is valid UTF-8, append in one shot.
-    let valid_res = try std.text.push_utf8(mut out, bytes)
-    if valid_res is .Ok(_) {
+    if (try std.text.push_utf8(mut out, bytes)) is .Ok(_) {
         return false
     }
     let n = bytes.len()
@@ -676,16 +694,10 @@ priv fn push_utf8_lossy(mut out: str, bytes: [u8]) -> bool {
     while i < n {
         let b0 = bytes[i]
         if b0 < 0x80u8 {
-            // Batch contiguous ASCII run for speed
-            while i < n {
-                let c = bytes[i]
-                if c < 0x80u8 {
-                    std.text.push_byte(mut out, c)
-                    i += 1
-                } else {
-                    break
-                }
-            }
+            // Bulk-copy contiguous ASCII run via SIMD scan
+            let next_hi = std.bytes.find_non_ascii(bytes, i, n)
+            push_ascii_slice(mut out, bytes[i..next_hi])
+            i = next_hi
         } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
             if i + 1 < n {
                 let b1 = bytes[i + 1]
@@ -764,30 +776,40 @@ priv fn push_utf8_lossy(mut out: str, bytes: [u8]) -> bool {
     replaced
 }
 
+@inline
 priv fn from_utf8_lossy(bytes: [u8]) -> str {
-    let out = std.text.with_capacity(bytes.len())
-    let _ = push_utf8_lossy(mut out, bytes)
-    out
+    std.text.from_utf8_lossy(bytes)
 }
 
 priv fn ascii_lower_from_bytes(bytes: [u8]) -> str {
-    let buf = std.bytes.Bytes.with_capacity(bytes.len())
-    let all_ascii = for b in bytes {
+    let n = bytes.len()
+    if n == 0 { return "" }
+    let needs_change = false
+    let non_ascii = for b in bytes {
         if b >= 0x80u8 {
-            break false
+            break true
         }
-        buf.push_byte(ascii_lower_byte(b))
+        if b >= 'A' && b <= 'Z' {
+            needs_change = true
+        }
     } else {
-        true
+        false
     }
-    if all_ascii {
-        return buf.to_str() ?? ""
+    if !non_ascii {
+        if !needs_change {
+            return std.bytes.to_str(bytes) ?? ""
+        }
+        let buf = std.bytes.Bytes.with_capacity(n)
+        for b in bytes {
+            buf.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        }
+        return std.bytes.Bytes.into_str(move buf) ?? ""
     }
-    let lossy = from_utf8_lossy(bytes)
+    let lossy = std.text.from_utf8_lossy(bytes)
     let lb: [u8] = lossy
     let tmp = std.bytes.Bytes.with_capacity(lb.len())
     for b in lb {
         tmp.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
     }
-    tmp.to_str() ?? lossy
+    std.bytes.Bytes.into_str(move tmp) ?? lossy
 }

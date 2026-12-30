@@ -543,12 +543,10 @@ priv const IBM850_TABLE: [u16; 128] = [
 // Label normalization and lookup (WHATWG / IANA / MIME aliases)
 // ---------------------------------------------------------------------------
 
-priv fn normalize_charset_label(raw: [u8]) -> str {
-    let (s, e) = trim_fws_range(raw, 0, raw.len())
-    let out = std.bytes.Bytes.with_capacity(e - s)
-    let i = s
-    while i < e {
-        let b = raw[i]
+priv fn normalize_charset_label_trimmed(raw: [u8]) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for b in raw {
         if b == '_' {
             out.push_byte('-')
         } else if b >= 'A' && b <= 'Z' {
@@ -558,16 +556,51 @@ priv fn normalize_charset_label(raw: [u8]) -> str {
         } else {
             return ""
         }
-        i += 1
     }
-    out.to_str() ?? ""
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 /// Resolves a MIME or WHATWG charset label (ASCII case-insensitive) to a [[Charset]].
 /// Following WHATWG and `stalwartlabs/mail-parser`, `iso-8859-1`, `latin1` and `us-ascii`
 /// map to `Charset.Windows1252` (superset for bytes 0x80..0x9F, identical on 0x00..0x7F and 0xA0..0xFF).
 pub fn Charset.from_label(label: [u8]) -> Option<Charset> {
-    let norm = normalize_charset_label(label)
+    let (s, e) = trim_fws_range(label, 0, label.len())
+    if s >= e { return .None }
+    let sub = label[s..e]
+    let n = sub.len()
+    // Zero-allocation fast path for the most common MIME charsets
+    if n == 5 {
+        if bytes_eq_ci_lower(sub, "utf-8") { return .Some(.Utf8) }
+        if bytes_eq_ci_lower(sub, "ascii") { return .Some(.Windows1252) }
+        if bytes_eq_ci_lower(sub, "utf-7") { return .Some(.Utf7) }
+    } else if n == 4 {
+        if bytes_eq_ci_lower(sub, "utf8") { return .Some(.Utf8) }
+        if bytes_eq_ci_lower(sub, "utf7") { return .Some(.Utf7) }
+    } else if n == 8 {
+        if bytes_eq_ci_lower(sub, "us-ascii") { return .Some(.Windows1252) }
+        if bytes_eq_ci_lower(sub, "utf-16le") { return .Some(.Utf16Le) }
+        if bytes_eq_ci_lower(sub, "utf-16be") { return .Some(.Utf16Be) }
+    } else if n == 10 {
+        if bytes_eq_ci_lower(sub, "iso-8859-1") { return .Some(.Windows1252) }
+        if bytes_eq_ci_lower(sub, "iso-8859-2") { return .Some(.Iso8859_2) }
+        if bytes_eq_ci_lower(sub, "iso-8859-5") { return .Some(.Iso8859_5) }
+        if bytes_eq_ci_lower(sub, "iso-8859-9") { return .Some(.Windows1254) }
+    } else if n == 12 {
+        if bytes_eq_ci_lower(sub, "windows-1252") { return .Some(.Windows1252) }
+        if bytes_eq_ci_lower(sub, "windows-1250") { return .Some(.Windows1250) }
+        if bytes_eq_ci_lower(sub, "windows-1251") { return .Some(.Windows1251) }
+    } else if n == 6 {
+        if bytes_eq_ci_lower(sub, "latin1") || bytes_eq_ci_lower(sub, "cp1252") { return .Some(.Windows1252) }
+        if bytes_eq_ci_lower(sub, "utf-16") { return .Some(.Utf16) }
+        if bytes_eq_ci_lower(sub, "koi8-r") { return .Some(.Koi8R) }
+        if bytes_eq_ci_lower(sub, "koi8-u") { return .Some(.Koi8U) }
+    } else if n == 11 {
+        if bytes_eq_ci_lower(sub, "iso-8859-15") { return .Some(.Iso8859_15) }
+    } else if n == 7 {
+        if bytes_eq_ci_lower(sub, "latin-1") { return .Some(.Windows1252) }
+        if bytes_eq_ci_lower(sub, "tis-620") { return .Some(.Windows874) }
+    }
+    let norm = normalize_charset_label_trimmed(sub)
     if norm.is_empty() { return .None }
     match norm {
         "utf-8" | "utf8" | "unicode-1-1-utf-8" | "unicode11utf8" | "unicode20utf8" | "x-unicode20utf8" => .Some(.Utf8),
@@ -620,16 +653,22 @@ pub fn Charset.from_label_str(label: str) -> Option<Charset> {
 // ---------------------------------------------------------------------------
 
 priv fn decode_single_byte_append(table: [u16; 128], bytes: [u8], mut out: str) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0
     let malformed = false
-    for b in bytes {
-        if b < 0x80u8 {
-            std.text.push_byte(mut out, b)
-        } else {
-            let cp = table[(b - 0x80u8).to_u64()].to_u32()
+    while i < n {
+        let next_hi = std.bytes.find_non_ascii(bytes, i, n)
+        if next_hi > i {
+            push_ascii_slice(mut out, bytes[i..next_hi])
+            i = next_hi
+        }
+        while i < n && bytes[i] >= 0x80u8 {
+            let cp = table[(bytes[i] - 0x80u8).to_u64()].to_u32()
             if cp == 0xFFFDu32 {
                 malformed = true
             }
             std.text.push_scalar(mut out, cp)
+            i += 1
         }
     }
     malformed
@@ -776,29 +815,46 @@ priv fn decode_utf7_append(bytes: [u8], mut out: str) -> bool {
     malformed
 }
 
+priv fn charset_is_ascii_superset(cs: Charset) -> bool {
+    !(cs is .Utf7 | .Utf16 | .Utf16Le | .Utf16Be)
+}
+
 /// Decodes `bytes` from charset `cs` into UTF-8 and appends to `out`.
 /// Returns `true` if any invalid/unmappable byte sequence was encountered.
 pub fn Charset.decode_append(cs: Charset, bytes: [u8], mut out: str) -> bool {
+    if bytes.is_empty() { return false }
     match cs {
         .Utf8 => push_utf8_lossy(mut out, bytes),
         .UsAscii => {
+            let n = bytes.len()
+            let i: u64 = 0
             let bad = false
-            for b in bytes {
-                if b < 0x80u8 {
-                    std.text.push_byte(mut out, b)
-                } else {
+            while i < n {
+                let next_hi = std.bytes.find_non_ascii(bytes, i, n)
+                if next_hi > i {
+                    push_ascii_slice(mut out, bytes[i..next_hi])
+                    i = next_hi
+                }
+                while i < n && bytes[i] >= 0x80u8 {
                     std.text.push_scalar(mut out, 0xFFFDu32)
                     bad = true
+                    i += 1
                 }
             }
             bad
         }
         .Iso8859_1 => {
-            for b in bytes {
-                if b < 0x80u8 {
-                    std.text.push_byte(mut out, b)
-                } else {
-                    std.text.push_scalar(mut out, b.to_u32())
+            let n = bytes.len()
+            let i: u64 = 0
+            while i < n {
+                let next_hi = std.bytes.find_non_ascii(bytes, i, n)
+                if next_hi > i {
+                    push_ascii_slice(mut out, bytes[i..next_hi])
+                    i = next_hi
+                }
+                while i < n && bytes[i] >= 0x80u8 {
+                    std.text.push_scalar(mut out, bytes[i].to_u32())
+                    i += 1
                 }
             }
             false
@@ -860,6 +916,13 @@ pub fn Charset.decode_append(cs: Charset, bytes: [u8], mut out: str) -> bool {
 
 /// Decodes `bytes` from charset `cs` to an owned UTF-8 `str`.
 pub fn Charset.decode(cs: Charset, bytes: [u8]) -> str {
+    if bytes.is_empty() { return "" }
+    if cs is .Utf8 {
+        return std.text.from_utf8_lossy(bytes)
+    }
+    if charset_is_ascii_superset(cs) && std.bytes.find_non_ascii(bytes, 0, bytes.len()) == bytes.len() {
+        return std.bytes.to_str(bytes) ?? ""
+    }
     let out = std.text.with_capacity(bytes.len())
     let _ = cs.decode_append(bytes, mut out)
     out
@@ -867,9 +930,52 @@ pub fn Charset.decode(cs: Charset, bytes: [u8]) -> str {
 
 /// Decodes `bytes` from charset `cs` to UTF-8 and reports whether malformed sequences occurred.
 pub fn Charset.decode_checked(cs: Charset, bytes: [u8]) -> (str, bool) {
+    if bytes.is_empty() { return ("", false) }
+    if cs is .Utf8 {
+        return try {
+            (std.bytes.to_str(bytes)?, false)
+        } catch {
+            std.Malformed { .. } => (std.text.from_utf8_lossy(bytes), true),
+        }
+    }
+    if charset_is_ascii_superset(cs) && std.bytes.find_non_ascii(bytes, 0, bytes.len()) == bytes.len() {
+        return (std.bytes.to_str(bytes) ?? "", false)
+    }
     let out = std.text.with_capacity(bytes.len())
     let malformed = cs.decode_append(bytes, mut out)
     (out, malformed)
+}
+
+/// Zero-copy UTF-8 / pure-ASCII transfer from an owned `Vec<u8>` to `str`.
+priv fn decode_vec_lossy(cs: Charset, move bytes: Vec<u8>) -> str {
+    if bytes.is_empty() { return "" }
+    if cs is .Utf8 {
+        return std.Vec.into_str_lossy(move bytes)
+    }
+    if charset_is_ascii_superset(cs) {
+        let bv = bytes.view_of()
+        if std.bytes.find_non_ascii(bv, 0, bv.len()) == bv.len() {
+            return std.Vec.into_str_lossy(move bytes)
+        }
+    }
+    cs.decode(bytes.view_of())
+}
+
+/// Zero-copy UTF-8 / pure-ASCII transfer from an owned `Vec<u8>` to `(str, had_malformed)`.
+priv fn decode_vec_checked(cs: Charset, move bytes: Vec<u8>) -> (str, bool) {
+    if bytes.is_empty() { return ("", false) }
+    if cs is .Utf8 {
+        let valid = std.bytes.is_valid_utf8(bytes.view_of())
+        let text = std.Vec.into_str_lossy(move bytes)
+        return (text, !valid)
+    }
+    if charset_is_ascii_superset(cs) {
+        let bv = bytes.view_of()
+        if std.bytes.find_non_ascii(bv, 0, bv.len()) == bv.len() {
+            return (std.Vec.into_str_lossy(move bytes), false)
+        }
+    }
+    cs.decode_checked(bytes.view_of())
 }
 
 /// Decodes `bytes` using a charset label (`"utf-8"`, `"iso-8859-1"`, etc.), falling back to UTF-8.

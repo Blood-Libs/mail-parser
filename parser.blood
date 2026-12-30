@@ -170,13 +170,14 @@ pub fn MessagePart.charset(p: MessagePart) -> Option<Charset> {
 
 /// Looks up the last header matching `name` (ASCII case-insensitive) on this part.
 pub fn MessagePart.header(p: MessagePart, name: str) -> Option<Header> {
-    let found: Option<Header> = .None
-    for h in p.headers {
-        if str_eq_ignore_case(h.raw_name, name) {
-            found = .Some(h.clone())
+    let i = p.headers.len()
+    while i > 0 {
+        i -= 1
+        if str_eq_ignore_case(p.headers[i].raw_name, name) {
+            return .Some(p.headers[i].clone())
         }
     }
-    found
+    .None
 }
 
 /// Structural index for a message (root message 0 or nested `message/rfc822` messages 1..N).
@@ -240,29 +241,41 @@ priv struct MimeClass {
 
 priv fn classify_mime(ct_opt: Option<ContentType>, parent_mime: MimeType) -> MimeClass {
     if ct_opt is .Some(ct) {
-        let sub = ct.subtype ?? ""
         if ct.ctype == "multipart" {
-            let mt = match sub {
-                "mixed" => MimeType.MultipartMixed,
-                "alternative" => MimeType.MultipartAlternative,
-                "related" => MimeType.MultipartRelated,
-                "digest" => MimeType.MultipartDigest,
-                "signed" => MimeType.MultipartSigned,
-                _ => MimeType.Other,
+            let mt = if ct.subtype is .Some(sub) {
+                match sub {
+                    "mixed" => MimeType.MultipartMixed,
+                    "alternative" => MimeType.MultipartAlternative,
+                    "related" => MimeType.MultipartRelated,
+                    "digest" => MimeType.MultipartDigest,
+                    "signed" => MimeType.MultipartSigned,
+                    _ => MimeType.Other,
+                }
+            } else {
+                MimeType.Other
             }
             MimeClass { is_multipart: true, is_inline_default: false, is_text: false, mime_type: mt }
         } else if ct.ctype == "text" {
-            if sub == "plain" || sub == "" {
-                MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
-            } else if sub == "html" {
-                MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextHtml }
+            if ct.subtype is .Some(sub) {
+                if sub == "plain" || sub.is_empty() {
+                    MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
+                } else if sub == "html" {
+                    MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextHtml }
+                } else {
+                    MimeClass { is_multipart: false, is_inline_default: false, is_text: true, mime_type: .TextOther }
+                }
             } else {
-                MimeClass { is_multipart: false, is_inline_default: false, is_text: true, mime_type: .TextOther }
+                MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
             }
         } else if ct.ctype == "image" || ct.ctype == "audio" || ct.ctype == "video" {
             MimeClass { is_multipart: false, is_inline_default: true, is_text: false, mime_type: .InlineMedia }
-        } else if ct.ctype == "message" && (sub == "rfc822" || sub == "global") {
-            MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Message }
+        } else if ct.ctype == "message" {
+            let is_msg = if ct.subtype is .Some(sub) { sub == "rfc822" || sub == "global" } else { false }
+            if is_msg {
+                MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Message }
+            } else {
+                MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Other }
+            }
         } else {
             MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Other }
         }
@@ -296,16 +309,11 @@ priv struct Delimiter {
     fallback: bool
 }
 
+@inline
 priv fn line_after(raw: [u8], from: u64) -> u64 {
     let n = raw.len()
-    let i = from
-    while i < n {
-        if raw[i] == '\n' {
-            return i + 1
-        }
-        i += 1
-    }
-    n
+    let nl = std.bytes.find_byte(raw, from, n, '\n')
+    if nl < n { nl + 1 } else { n }
 }
 
 priv fn delimiter_at_line(raw: [u8], line: u64, frame_idx: u64, boundary: [u8]) -> Option<Delimiter> {
@@ -313,9 +321,7 @@ priv fn delimiter_at_line(raw: [u8], line: u64, frame_idx: u64, boundary: [u8]) 
     let blen = boundary.len()
     if blen == 0 || line + 2 + blen > n { return .None }
     if raw[line] != '-' || raw[line + 1] != '-' { return .None }
-    for j in 0..blen {
-        if raw[line + 2 + j] != boundary[j] { return .None }
-    }
+    if !std.bytes.eq(raw[line + 2..line + 2 + blen], boundary) { return .None }
     let after = line + 2 + blen
     let is_close = if after + 1 < n && raw[after] == '-' && raw[after + 1] == '-' {
         true
@@ -340,25 +346,20 @@ priv fn delimiter_mid_line(raw: [u8], from: u64, limit: u64, frame_idx: u64, bou
     let i = from
     let max_start = lim - (2 + blen)
     while i <= max_start {
-        if raw[i] == '-' && raw[i + 1] == '-' {
-            let matched = for j in 0..blen {
-                if raw[i + 2 + j] != boundary[j] { break false }
-            } else {
-                true
-            }
-            if matched {
-                let after = i + 2 + blen
-                let is_close = after + 1 < raw.len() && raw[after] == '-' && raw[after + 1] == '-'
-                return .Some(Delimiter {
-                    frame_idx,
-                    line: i,
-                    next: line_after(raw, after),
-                    is_close,
-                    fallback: true,
-                })
-            }
+        let hit = std.bytes.find(raw, i, max_start + 2, "--")
+        if hit > max_start { break }
+        if std.bytes.eq(raw[hit + 2..hit + 2 + blen], boundary) {
+            let after = hit + 2 + blen
+            let is_close = after + 1 < raw.len() && raw[after] == '-' && raw[after + 1] == '-'
+            return .Some(Delimiter {
+                frame_idx,
+                line: hit,
+                next: line_after(raw, after),
+                is_close,
+                fallback: true,
+            })
         }
-        i += 1
+        i = hit + 1
     }
     .None
 }
@@ -417,6 +418,7 @@ priv fn is_header_line_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == 0x0Cu8
 }
 
+@inline
 priv fn resolve_header_form(conf: MessageParser, hname: HeaderName, raw_name: [u8]) -> HeaderForm {
     // MIME structural headers always retain their MIME form
     match hname {
@@ -424,10 +426,12 @@ priv fn resolve_header_form(conf: MessageParser, hname: HeaderName, raw_name: [u
         .ContentTransferEncoding => return .Text,
         _ => ()
     }
-    for rule in conf.custom_headers {
-        let rb: [u8] = rule.name
-        if bytes_eq_ignore_case(raw_name, rb) {
-            return rule.form
+    if !conf.custom_headers.is_empty() {
+        for rule in conf.custom_headers {
+            let rb: [u8] = rule.name
+            if bytes_eq_ignore_case(raw_name, rb) {
+                return rule.form
+            }
         }
     }
     match hname {
@@ -460,20 +464,39 @@ priv fn seek_next_delimiter(frames: Vec<ParseFrame>, base: u64, src: [u8], from:
     }
     if !has_mp { return .None }
     let n = src.len()
-    let line = from
-    // If `from` is not at start of line, still check at `from` first (matches RFC 2046 preamble-less multipart)
-    while line < n {
-        if line + 1 < n && src[line] == '-' && src[line + 1] == '-' {
-            if find_open_delimiter_at(frames, base, src, line) is .Some(d) {
-                return .Some(d)
-            }
+    if from >= n { return .None }
+    // Check at `from` first (RFC 2046 preamble-less multipart)
+    if from + 1 < n && src[from] == '-' && src[from + 1] == '-' {
+        if find_open_delimiter_at(frames, base, src, from) is .Some(d) {
+            return .Some(d)
         }
-        // Advance to next line start
-        let i = line
-        while i < n && src[i] != '\n' { i += 1 }
-        line = if i < n { i + 1 } else { n }
+    }
+    // SIMD scan directly for "\n--" across the raw slice without allocating lines
+    let pos = from
+    while pos + 2 < n {
+        let hit = std.bytes.find(src, pos, n, "\n--")
+        if hit >= n { return .None }
+        let line = hit + 1
+        if find_open_delimiter_at(frames, base, src, line) is .Some(d) {
+            return .Some(d)
+        }
+        pos = hit + 3
     }
     .None
+}
+
+/// Returns the static canonical header name literal when `raw` matches exact RFC casing
+/// (zero heap allocation / zero UTF-8 scan / zero clone cost), falling back to lossy UTF-8 otherwise.
+@inline
+priv fn intern_raw_header_name(hname: HeaderName, raw: [u8]) -> str {
+    if !(hname is .Other(_)) {
+        let canon = hname.to_str()
+        let cb: [u8] = canon
+        if std.bytes.eq(raw, cb) {
+            return canon
+        }
+    }
+    from_utf8_lossy(raw)
 }
 
 priv fn parse_header_block(
@@ -484,7 +507,8 @@ priv fn parse_header_block(
     offset: u64,
     mut total_headers: u64,
 ) -> HeaderBlockResult {
-    let headers: Vec<Header> = []
+    let init_cap: u64 = if frames.len() <= base + 1 { 12 } else { 4 }
+    let headers: Vec<Header> = Vec.with_capacity(init_cap)
     let content_type: Option<ContentType> = .None
     let content_disposition: Option<ContentType> = .None
     let encoding = Encoding.None
@@ -541,27 +565,15 @@ priv fn parse_header_block(
         let field_start = s
         let field_end = field_start + first_field_end(src[field_start..n])
         // Find ':' before first '\n'
-        let colon: Option<u64> = .None
-        let first_nl = field_end
         let k = field_start
-        // Skip leading ':' if pathological
         while k < field_end && src[k] == ':' { k += 1 }
-        while k < field_end {
-            if src[k] == ':' {
-                colon = .Some(k)
-                break
-            }
-            if src[k] == '\n' {
-                first_nl = k + 1
-                break
-            }
-            k += 1
-        }
-        let .Some(col_pos) = colon else {
+        let hit = std.bytes.find_byte2(src, k, field_end, ':', '\n')
+        if hit >= field_end || src[hit] == '\n' {
             // Line without ':' (e.g. mbox "From ..." envelope line or stray junk): skip this line
-            line = first_nl
+            line = if hit < field_end { hit + 1 } else { field_end }
             continue
         }
+        let col_pos = hit
         let name_end = col_pos
         while name_end > field_start && is_blank(src[name_end - 1]) {
             name_end -= 1
@@ -576,7 +588,7 @@ priv fn parse_header_block(
             let raw_val_slice = src[val_start..field_end]
             let hname = HeaderName.from_bytes(raw_name_slice)
             let form = resolve_header_form(conf, hname, raw_name_slice)
-            let hval = form.parse(raw_val_slice)
+            let hval = parse_header_form_bounded(form, raw_val_slice)
             match hname {
                 .ContentType => {
                     if hval.as_content_type() is .Some(ct) {
@@ -595,9 +607,10 @@ priv fn parse_header_block(
                 }
                 _ => ()
             }
+            let raw_name = intern_raw_header_name(hname, raw_name_slice)
             headers.push(Header {
                 name: move hname,
-                raw_name: from_utf8_lossy(raw_name_slice),
+                raw_name: move raw_name,
                 raw_value: from_utf8_lossy(raw_val_slice),
                 value: move hval,
                 offset_field: field_start,
@@ -633,16 +646,23 @@ priv fn get_source_bytes(raw: Vec<u8>, decoded_sources: Vec<Vec<u8>>, source_ind
     }
 }
 
-priv fn part_has_name(ct_opt: Option<ContentType>, cd_opt: Option<ContentType>) -> bool {
-    if cd_opt is .Some(cd) {
-        if cd.filename() is .Some(f) {
-            if !f.is_empty() { return true }
+priv fn ct_has_nonempty_param(ct: ContentType, key: str) -> bool {
+    let i = ct.params.len()
+    while i > 0 {
+        i -= 1
+        if str_eq_ignore_case(ct.params[i].name, key) {
+            return !ct.params[i].value.is_empty()
         }
     }
+    false
+}
+
+priv fn part_has_name(ct_opt: Option<ContentType>, cd_opt: Option<ContentType>) -> bool {
+    if cd_opt is .Some(cd) {
+        if ct_has_nonempty_param(cd, "filename") { return true }
+    }
     if ct_opt is .Some(ct) {
-        if ct.name() is .Some(n) {
-            if !n.is_empty() { return true }
-        }
+        if ct_has_nonempty_param(ct, "name") { return true }
     }
     false
 }
@@ -835,9 +855,9 @@ priv fn unwind_frames(
 priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Option<Message> {
     let raw = input.to_vec()
     let decoded_sources: Vec<Vec<u8>> = []
-    let parts: Vec<MessagePart> = []
-    let messages: Vec<MessageEntry> = []
-    let frames: Vec<ParseFrame> = []
+    let parts: Vec<MessagePart> = Vec.with_capacity(if headers_only { 1 } else { 8 })
+    let messages: Vec<MessageEntry> = Vec.with_capacity(1)
+    let frames: Vec<ParseFrame> = Vec.with_capacity(4)
 
     // Open root message 0
     messages.push(MessageEntry {
@@ -1486,24 +1506,76 @@ pub fn Message.headers(msg: Message) -> [Header] {
 
 /// Looks up the last header matching `name` (ASCII case-insensitive) on the active message.
 pub fn Message.header(msg: Message, name: str) -> Option<Header> {
-    let found: Option<Header> = .None
-    for h in msg.headers() {
-        if str_eq_ignore_case(h.raw_name, name) {
-            found = .Some(h.clone())
+    let hdrs = msg.headers()
+    let i = hdrs.len()
+    while i > 0 {
+        i -= 1
+        if str_eq_ignore_case(hdrs[i].raw_name, name) {
+            return .Some(hdrs[i].clone())
         }
     }
-    found
+    .None
 }
 
 /// Looks up the last header matching a typed [[HeaderName]] on the active message.
 pub fn Message.header_by_name(msg: Message, name: HeaderName) -> Option<Header> {
-    let found: Option<Header> = .None
-    for h in msg.headers() {
-        if h.name == name {
-            found = .Some(h.clone())
+    let hdrs = msg.headers()
+    let i = hdrs.len()
+    while i > 0 {
+        i -= 1
+        if hdrs[i].name == name {
+            return .Some(hdrs[i].clone())
         }
     }
-    found
+    .None
+}
+
+priv fn last_header_text(msg: Message, name: HeaderName) -> Option<str> {
+    let hdrs = msg.headers()
+    let i = hdrs.len()
+    while i > 0 {
+        i -= 1
+        if hdrs[i].name == name {
+            return hdrs[i].value.as_text()
+        }
+    }
+    .None
+}
+
+priv fn last_header_text_list(msg: Message, name: HeaderName) -> Vec<str> {
+    let hdrs = msg.headers()
+    let i = hdrs.len()
+    while i > 0 {
+        i -= 1
+        if hdrs[i].name == name {
+            return hdrs[i].value.as_text_list() ?? []
+        }
+    }
+    []
+}
+
+priv fn last_header_address(msg: Message, name: HeaderName) -> Option<AddressList> {
+    let hdrs = msg.headers()
+    let i = hdrs.len()
+    while i > 0 {
+        i -= 1
+        if hdrs[i].name == name {
+            return hdrs[i].value.as_address()
+        }
+    }
+    .None
+}
+
+priv fn last_header_datetime(msg: Message, name: HeaderName) -> Option<DateTime> {
+    let hdrs = msg.headers()
+    let i = hdrs.len()
+    while i > 0 {
+        i -= 1
+        if hdrs[i].name == name {
+            return hdrs[i].value.as_datetime()
+        }
+    }
+    .None
 }
 
 /// Returns all headers matching `name` (ASCII case-insensitive) in document order.
@@ -1518,8 +1590,7 @@ pub fn Message.headers_named(msg: Message, name: str) -> Vec<Header> {
 }
 
 pub fn Message.subject(msg: Message) -> Option<str> {
-    let h = msg.header_by_name(.Subject)?
-    h.value.as_text()
+    last_header_text(msg, .Subject)
 }
 
 pub fn Message.thread_name(msg: Message) -> Option<str> {
@@ -1528,82 +1599,59 @@ pub fn Message.thread_name(msg: Message) -> Option<str> {
 }
 
 pub fn Message.comments(msg: Message) -> Option<str> {
-    let h = msg.header_by_name(.Comments)?
-    h.value.as_text()
+    last_header_text(msg, .Comments)
 }
 
 pub fn Message.mime_version(msg: Message) -> Option<str> {
-    let h = msg.header_by_name(.MimeVersion)?
-    h.value.as_text()
+    last_header_text(msg, .MimeVersion)
 }
 
 pub fn Message.from(msg: Message) -> Option<AddressList> {
-    let h = msg.header_by_name(.From)?
-    h.value.as_address()
+    last_header_address(msg, .From)
 }
 
 pub fn Message.to(msg: Message) -> Option<AddressList> {
-    let h = msg.header_by_name(.To)?
-    h.value.as_address()
+    last_header_address(msg, .To)
 }
 
 pub fn Message.cc(msg: Message) -> Option<AddressList> {
-    let h = msg.header_by_name(.Cc)?
-    h.value.as_address()
+    last_header_address(msg, .Cc)
 }
 
 pub fn Message.bcc(msg: Message) -> Option<AddressList> {
-    let h = msg.header_by_name(.Bcc)?
-    h.value.as_address()
+    last_header_address(msg, .Bcc)
 }
 
 pub fn Message.reply_to(msg: Message) -> Option<AddressList> {
-    let h = msg.header_by_name(.ReplyTo)?
-    h.value.as_address()
+    last_header_address(msg, .ReplyTo)
 }
 
 pub fn Message.sender(msg: Message) -> Option<AddressList> {
-    let h = msg.header_by_name(.Sender)?
-    h.value.as_address()
+    last_header_address(msg, .Sender)
 }
 
 pub fn Message.date(msg: Message) -> Option<DateTime> {
-    let h = msg.header_by_name(.Date)?
-    h.value.as_datetime()
+    last_header_datetime(msg, .Date)
 }
 
 pub fn Message.resent_date(msg: Message) -> Option<DateTime> {
-    let h = msg.header_by_name(.ResentDate)?
-    h.value.as_datetime()
+    last_header_datetime(msg, .ResentDate)
 }
 
 pub fn Message.message_id(msg: Message) -> Option<str> {
-    let h = msg.header_by_name(.MessageId)?
-    h.value.as_text()
+    last_header_text(msg, .MessageId)
 }
 
 pub fn Message.in_reply_to(msg: Message) -> Vec<str> {
-    if msg.header_by_name(.InReplyTo) is .Some(h) {
-        h.value.as_text_list() ?? []
-    } else {
-        []
-    }
+    last_header_text_list(msg, .InReplyTo)
 }
 
 pub fn Message.references(msg: Message) -> Vec<str> {
-    if msg.header_by_name(.References) is .Some(h) {
-        h.value.as_text_list() ?? []
-    } else {
-        []
-    }
+    last_header_text_list(msg, .References)
 }
 
 pub fn Message.return_path(msg: Message) -> Vec<str> {
-    if msg.header_by_name(.ReturnPath) is .Some(h) {
-        h.value.as_text_list() ?? []
-    } else {
-        []
-    }
+    last_header_text_list(msg, .ReturnPath)
 }
 
 /// Returns the last address of `Return-Path`, or else the first address of `From`.
@@ -1621,11 +1669,7 @@ pub fn Message.return_address(msg: Message) -> Option<str> {
 }
 
 pub fn Message.keywords(msg: Message) -> Vec<str> {
-    if msg.header_by_name(.Keywords) is .Some(h) {
-        h.value.as_text_list() ?? []
-    } else {
-        []
-    }
+    last_header_text_list(msg, .Keywords)
 }
 
 pub fn Message.content_type(msg: Message) -> Option<ContentType> {
@@ -1642,8 +1686,15 @@ pub fn Message.content_id(msg: Message) -> Option<str> {
 
 /// Returns the oldest hop (last `Received` header in document order).
 pub fn Message.received(msg: Message) -> Option<Received> {
-    let h = msg.header_by_name(.Received)?
-    h.value.as_received()
+    let hdrs = msg.headers()
+    let i = hdrs.len()
+    while i > 0 {
+        i -= 1
+        if hdrs[i].name is .Received {
+            return hdrs[i].value.as_received()
+        }
+    }
+    .None
 }
 
 /// Returns every `Received` header in document order (newest hop first).
@@ -1717,33 +1768,67 @@ pub fn Message.part_decoded_len(msg: Message, part_id: u64) -> u64 {
     msg.part_decoded(part_id).len()
 }
 
+/// Resolves a part's declared charset without cloning the parameter string.
+priv fn resolve_part_charset(p: MessagePart) -> (Charset, bool) {
+    if p.content_type is .Some(ct) {
+        let i = ct.params.len()
+        while i > 0 {
+            i -= 1
+            if str_eq_ignore_case(ct.params[i].name, "charset") {
+                if Charset.from_label_str(ct.params[i].value) is .Some(known_cs) {
+                    return (known_cs, false)
+                }
+                return (Charset.Utf8, true)
+            }
+        }
+    }
+    (Charset.Utf8, false)
+}
+
 /// Decodes a text or HTML part's body (transfer encoding + charset conversion) with [[DecodeProblems]].
 pub fn Message.part_text_checked(msg: Message, part_id: u64) -> Option<(str, DecodeProblems)> {
     if part_id >= msg.parts.len() { return .None }
     let p = msg.parts[part_id]
     if !p.is_text() { return .None }
-    let (decoded, problems) = msg.part_decoded_checked(part_id)
-    let cs = if p.charset_label() is .Some(label) {
-        if Charset.from_label_str(label) is .Some(known_cs) {
-            known_cs
-        } else {
-            problems = problems.with_problem(PROBLEM_UNKNOWN_CHARSET)
-            Charset.Utf8
-        }
-    } else {
-        Charset.Utf8
+    let raw_body = msg.part_raw_body(part_id)
+    let problems = DecodeProblems.empty()
+    if p.unknown_encoding {
+        problems = problems.with_problem(PROBLEM_UNKNOWN_TRANSFER_ENCODING)
     }
-    let (text, bad_cs) = cs.decode_checked(decoded.view_of())
+    let (cs, unknown_cs) = resolve_part_charset(p)
+    if unknown_cs {
+        problems = problems.with_problem(PROBLEM_UNKNOWN_CHARSET)
+    }
+    if p.encoding is .None {
+        let (text, bad_cs) = cs.decode_checked(raw_body)
+        if bad_cs {
+            problems = problems.with_problem(PROBLEM_MALFORMED_CHARSET)
+        }
+        return .Some((move text, problems))
+    }
+    let (decoded, bad_te) = p.encoding.decode_checked(raw_body)
+    if bad_te {
+        problems = problems.with_problem(PROBLEM_MALFORMED_TRANSFER_ENCODING)
+    }
+    let (text, bad_cs) = decode_vec_checked(cs, move decoded)
     if bad_cs {
         problems = problems.with_problem(PROBLEM_MALFORMED_CHARSET)
     }
-    .Some((text, problems))
+    .Some((move text, problems))
 }
 
 /// Decodes a text or HTML part's body (transfer encoding + charset conversion) to UTF-8.
 pub fn Message.part_text(msg: Message, part_id: u64) -> Option<str> {
-    let (text, _) = msg.part_text_checked(part_id)?
-    .Some(text)
+    if part_id >= msg.parts.len() { return .None }
+    let p = msg.parts[part_id]
+    if !p.is_text() { return .None }
+    let raw_body = msg.part_raw_body(part_id)
+    let (cs, _) = resolve_part_charset(p)
+    if p.encoding is .None {
+        return .Some(cs.decode(raw_body))
+    }
+    let decoded = p.encoding.decode(raw_body)
+    .Some(decode_vec_lossy(cs, move decoded))
 }
 
 // ---------------------------------------------------------------------------
@@ -1804,8 +1889,9 @@ pub fn Message.body_html(msg: Message) -> Option<str> {
 
 /// Returns all non-inline attachment parts of the active message.
 pub fn Message.attachments(msg: Message) -> Vec<MessagePart> {
-    let out: Vec<MessagePart> = []
-    for pid in active_entry(msg).attachments {
+    let ids = active_entry(msg).attachments.view_of()
+    let out: Vec<MessagePart> = Vec.with_capacity(ids.len())
+    for pid in ids {
         if pid < msg.parts.len() {
             out.push(msg.parts[pid].clone())
         }
@@ -1815,8 +1901,9 @@ pub fn Message.attachments(msg: Message) -> Vec<MessagePart> {
 
 /// Returns all inline attachment parts (e.g. `multipart/related` CID images, `Content-Disposition: inline`).
 pub fn Message.inline_attachments(msg: Message) -> Vec<MessagePart> {
-    let out: Vec<MessagePart> = []
-    for pid in active_entry(msg).inline_attachments {
+    let ids = active_entry(msg).inline_attachments.view_of()
+    let out: Vec<MessagePart> = Vec.with_capacity(ids.len())
+    for pid in ids {
         if pid < msg.parts.len() {
             out.push(msg.parts[pid].clone())
         }

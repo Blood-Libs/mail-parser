@@ -237,3 +237,116 @@ test "text to html escaping" {
     let h = text_to_html("a < b & \"c\" > d\nlinha 2")
     assert h == "<html><body>a &lt; b &amp; \"c\" &gt; d<br/>linha 2</body></html>"
 }
+
+// ---------------------------------------------------------------------------
+// Optimization edge cases (v0.2.0): Base64 76/64-col, padding/whitespace,
+// chunked QP, RFC 2047 fast-paths, and charset ASCII/UTF-8 fast-paths
+// ---------------------------------------------------------------------------
+
+test "base64 76-col 64-col blank lines concatenated blocks and truncated padding" {
+    // 76-char line followed by short padded line (standard MIME attachment layout)
+    let line76 = "VGhlIHF1aWNrIGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZy4gVGhlIHF1aWNrIGJy\r\nb3duIGZveCE=\r\n"
+    let (d1, bad1) = decode_base64_checked(as_bytes(line76))
+    assert !bad1
+    assert vec_str(d1) == "The quick brown fox jumps over the lazy dog. The quick brown fox!"
+
+    // 64-char PEM-style line with blank CRLF line between chunks
+    let line64 = "VGhlIHF1aWNrIGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZy4gMTIz\r\n\r\nNDU2Nzg5MA=="
+    let (d2, bad2) = decode_base64_checked(as_bytes(line64))
+    assert !bad2
+    assert vec_str(d2) == "The quick brown fox jumps over the lazy dog. 1234567890"
+
+    // Leading/trailing whitespace and embedded spaces on a >=16 byte line (forces LUT fallback)
+    let spaced = "  SGVsbG8sIFdvcmxk  IQ==  \n"
+    let (d3, bad3) = decode_base64_checked(as_bytes(spaced))
+    assert !bad3
+    assert vec_str(d3) == "Hello, World!"
+
+    // Truncated single '=' padding when two '=' were expected (count == 2)
+    let (d4, bad4) = decode_base64_checked(as_bytes("SGVsbG8sIFdvcmxkIQ="))
+    assert !bad4
+    assert vec_str(d4) == "Hello, World!"
+
+    // Extra padding '===' flags malformed but still decodes cleanly
+    let (d5, bad5) = decode_base64_checked(as_bytes("SGVsbG8sIFdvcmxkIQ==="))
+    assert bad5
+    assert vec_str(d5) == "Hello, World!"
+
+    // Concatenated Base64 blocks with '=' in between (real-world mailer quirk)
+    let (d6, bad6) = decode_base64_checked(as_bytes("SGVsbG8=\r\nV29ybGQ="))
+    assert bad6
+    assert vec_str(d6) == "HelloWorld"
+
+    // Trailing non-whitespace junk after valid padded 16+ byte line
+    let (d7, bad7) = decode_base64_checked(as_bytes("SGVsbG8sIFdvcmxkIQ==\r\n***"))
+    assert bad7
+    assert vec_str(d7) == "Hello, World!"
+}
+
+test "quoted printable chunked fast path adjacent escapes and soft breaks" {
+    // Pure literal chunk with zero '=' (hits zero-escape fast path)
+    let plain = "Just plain ASCII text across\r\nmultiple lines without escapes 1234567890."
+    let (dp, badp) = decode_quoted_printable_checked(as_bytes(plain))
+    assert !badp
+    assert vec_str(dp) == plain
+
+    // Long literal chunk + adjacent UTF-8 escapes + CRLF and LF soft breaks + trailing blanks
+    let chunked = "Prefixo longo sem escapes para testar copia em bloco de mais de 64 bytes: "
+    chunked.push("=C3=A7=C3=A3=C3=B5=\r\ncontinuacao_crlf=\ncontinuacao_lf=  \t\nfim=3D=20ok")
+    let (dc, badc) = decode_quoted_printable_checked(as_bytes(chunked))
+    assert !badc
+    assert vec_str(dc) == "Prefixo longo sem escapes para testar copia em bloco de mais de 64 bytes: çãõcontinuacao_crlfcontinuacao_lffim= ok"
+
+    // Malformed '=' followed immediately by valid '=3D'
+    let (dm, badm) = decode_quoted_printable_checked(as_bytes("x==3Dy"))
+    assert badm
+    assert vec_str(dm) == "x==y"
+
+    // Truncated '=A' at EOF preserves '=' and 'A' and flags malformed
+    let (dt, badt) = decode_quoted_printable_checked(as_bytes("end=A"))
+    assert badt
+    assert vec_str(dt) == "end=A"
+}
+
+test "rfc2047 fast paths without encoded words and folded plain headers" {
+    // Plain single-line ASCII (no '=?', no CR/LF)
+    assert decode_rfc2047_str("  Simple ASCII Subject #42  ") == "Simple ASCII Subject #42"
+
+    // Folded multi-line ASCII with CRLF, LF, tabs and multiple spaces before fold
+    let folded = "Line one   \r\n\t line two\n   line three  \r\n  line four"
+    assert decode_rfc2047_str(folded) == "Line one line two line three line four"
+
+    // Plain text containing '=' without '?' (must stay on fast path)
+    assert decode_rfc2047_str("ratio=4.85% && a=b") == "ratio=4.85% && a=b"
+
+    // Single encoded-word UTF-8 B-encoding (zero-copy Bytes.into_str_lossy path)
+    assert decode_rfc2047_str("=?UTF-8?B?UmVsYXTDs3Jpbw==?=") == "Relatório"
+
+    // Adjacent encoded-words with different charsets
+    assert decode_rfc2047_str("=?UTF-8?Q?Ol=C3=A1?= =?ISO-8859-1?Q?_Jos=E9?=") == "Olá José"
+}
+
+test "charset fast paths pure ascii and non ascii single byte" {
+    // Pure ASCII on UsAscii, Iso8859_1, Windows1252, Utf8
+    let ascii = "Hello world! 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz"
+    let (t1, b1) = Charset.UsAscii.decode_checked(as_bytes(ascii))
+    assert !b1 && t1 == ascii
+    let (t2, b2) = Charset.Iso8859_1.decode_checked(as_bytes(ascii))
+    assert !b2 && t2 == ascii
+    let (t3, b3) = Charset.Windows1252.decode_checked(as_bytes(ascii))
+    assert !b3 && t3 == ascii
+    let (t4, b4) = Charset.Utf8.decode_checked(as_bytes(ascii))
+    assert !b4 && t4 == ascii
+
+    // UsAscii with non-ASCII byte flags malformed and replaces with U+FFFD
+    let bad_ascii: Vec<u8> = ['O', 'K', ' ', 0x80u8, ' ', 'X']
+    let (ua_txt, ua_bad) = Charset.UsAscii.decode_checked(bad_ascii.view_of())
+    assert ua_bad
+    assert ua_txt == "OK \u{FFFD} X"
+
+    // Windows1252 unassigned byte 0x81 still flags malformed and emits U+FFFD
+    let bad_w1252: Vec<u8> = ['a', 0x81u8, 'b']
+    let (w_txt, w_bad) = Charset.Windows1252.decode_checked(bad_w1252.view_of())
+    assert w_bad
+    assert w_txt == "a\u{FFFD}b"
+}

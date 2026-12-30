@@ -786,3 +786,45 @@ test "seeded fuzz malformed bytes never trap" (seed: u64, mut t: std.Tape) {
         let _ = msg.authentication_results()
     }
 }
+
+test "mixed case headers preserve raw_name and boundary crlf lf edge cases" {
+    // Mixed-case header names must resolve to typed HeaderName AND preserve exact raw_name
+    let mixed_raw = cat([
+        "fRoM: \"Alice\" <alice@example.com>\r\n",
+        "sUbJeCt: Mixed Case Test\r\n",
+        "mEsSaGe-Id: <mix-1@example.com>\r\n",
+        "cOnTeNt-TyPe: MuLtIpArT/aLtErNaTiVe; BoUnDaRy=\"b_edge\"\r\n",
+        "\r\n",
+        "--b_edge\n",
+        "CONTENT-TYPE: TEXT/PLAIN; CHARSET=\"UTF-8\"\n",
+        "cOnTeNt-TrAnSfEr-EnCoDiNg: QuOtEd-PrInTaBlE\n",
+        "\n",
+        "Line with --\n--fake-boundary\r\n--\n--b_edge\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "\r\n",
+        "<p>Second</p>\r\n",
+        "--b_edge--\n",
+    ])
+    let msg = expect_some(move parse_str(mixed_raw), "mixed_raw")?
+    assert msg.subject() == .Some("Mixed Case Test")
+    assert msg.message_id() == .Some("mix-1@example.com")
+    let fh = expect_some(move msg.header("from"), "from hdr")?
+    assert fh.raw_name == "fRoM"
+    assert fh.name == .From
+    let sh = expect_some(move msg.header("SUBJECT"), "subj hdr")?
+    assert sh.raw_name == "sUbJeCt"
+    assert sh.name == .Subject
+    let cth = expect_some(move msg.header("content-type"), "ct hdr")?
+    assert cth.raw_name == "cOnTeNt-TyPe"
+    assert cth.name == .ContentType
+
+    // Body must keep "--\n--fake-boundary\r\n--" intact up to the real "\n--b_edge\r\n"
+    assert msg.body_text() == .Some("Line with --\n--fake-boundary\r\n--")
+    assert msg.body_html() == .Some("<p>Second</p>")
+
+    // Preamble-less multipart (delimiter immediately after blank line at offset 0 of body)
+    let no_preamble = "Content-Type: multipart/mixed; boundary=\"np\"\n\n--np\nContent-Type: text/plain\n\nHi\n--np--"
+    let m_np = expect_some(move parse_str(no_preamble), "no_preamble")?
+    assert m_np.body_text() == .Some("Hi")
+    assert !m_np.root_part().flags.contains(FLAG_UNTERMINATED)
+}

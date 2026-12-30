@@ -12,7 +12,6 @@ namespace mail_parser
 pub fn parse_transfer_encoding(raw: [u8]) -> (Encoding, bool) {
     let n = raw.len()
     let i: u64 = 0
-    // Skip leading FWS and comments
     let tok_start: u64 = 0
     let tok_end: u64 = 0
     let found = false
@@ -51,103 +50,206 @@ pub fn parse_transfer_encoding(raw: [u8]) -> (Encoding, bool) {
         return (.None, true)
     }
     let tok = raw[tok_start..tok_end]
-    if bytes_eq_ignore_case_str(tok, "base64") {
-        (.Base64, true)
-    } else if bytes_eq_ignore_case_str(tok, "quoted-printable") {
-        (.QuotedPrintable, true)
-    } else if bytes_eq_ignore_case_str(tok, "7bit")
-        || bytes_eq_ignore_case_str(tok, "8bit")
-        || bytes_eq_ignore_case_str(tok, "binary")
-    {
-        (.None, true)
-    } else {
-        (.None, false)
+    let tlen = tok.len()
+    if tlen == 6 {
+        if bytes_eq_ci_lower(tok, "base64") {
+            return (.Base64, true)
+        }
+        if bytes_eq_ci_lower(tok, "binary") {
+            return (.None, true)
+        }
+    } else if tlen == 16 {
+        if bytes_eq_ci_lower(tok, "quoted-printable") {
+            return (.QuotedPrintable, true)
+        }
+    } else if tlen == 4 {
+        if bytes_eq_ci_lower(tok, "7bit") || bytes_eq_ci_lower(tok, "8bit") {
+            return (.None, true)
+        }
     }
+    (.None, false)
 }
 
 // ---------------------------------------------------------------------------
 // Base64 decoder (RFC 2045 Section 6.8, fault-tolerant)
 // ---------------------------------------------------------------------------
 
-priv fn b64_char_val(b: u8) -> Option<u32> {
-    if b >= 'A' && b <= 'Z' {
-        .Some((b - 'A').to_u32())
-    } else if b >= 'a' && b <= 'z' {
-        .Some((b - 'a' + 26u8).to_u32())
-    } else if b >= '0' && b <= '9' {
-        .Some((b - '0' + 52u8).to_u32())
-    } else if b == '+' {
-        .Some(62u32)
-    } else if b == '/' {
-        .Some(63u32)
-    } else {
-        .None
-    }
-}
+// Lookup table for MIME Base64 decoding:
+//   0..=63 : valid Base64 sextet value
+//   253    : '=' padding
+//   254    : ASCII whitespace (' ', '\t', '\r', '\n')
+//   255    : invalid / malformed byte
+priv const B64_PAD: u8 = 253u8
+priv const B64_WS: u8 = 254u8
+
+priv const B64_LUT: [u8; 256] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 255, 255, 254, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,  62, 255, 255, 255,  63,
+     52,  53,  54,  55,  56,  57,  58,  59,  60,  61, 255, 255, 255, 253, 255, 255,
+    255,   0,   1,   2,   3,   4,   5,   6,   7,   8,   9,  10,  11,  12,  13,  14,
+     15,  16,  17,  18,  19,  20,  21,  22,  23,  24,  25, 255, 255, 255, 255, 255,
+    255,  26,  27,  28,  29,  30,  31,  32,  33,  34,  35,  36,  37,  38,  39,  40,
+     41,  42,  43,  44,  45,  46,  47,  48,  49,  50,  51, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
 
 /// Decodes MIME Base64 (RFC 2045) tolerantly: skips whitespace/line breaks and stray invalid bytes,
 /// returning `(decoded_bytes, had_malformed_input)`.
 pub fn decode_base64_checked(input: [u8]) -> (Vec<u8>, bool) {
-    let cap = (input.len() / 4) * 3 + 3
-    let out: Vec<u8> = Vec.with_capacity(cap)
-    let malformed = false
-    let buf: u32 = 0u32
-    let count: u32 = 0u32
     let n = input.len()
-    let i: u64 = 0
-    while i < n {
-        let b = input[i]
-        i += 1
-        if b64_char_val(b) is .Some(v) {
-            buf = (buf << 6u32) | v
-            count += 1u32
-            if count == 4u32 {
-                out.push(((buf >> 16u32) & 0xFFu32).to_u8())
-                out.push(((buf >> 8u32) & 0xFFu32).to_u8())
-                out.push((buf & 0xFFu32).to_u8())
-                buf = 0u32
-                count = 0u32
-            }
-        } else if b == '=' {
-            if count == 2u32 {
-                out.push(((buf >> 4u32) & 0xFFu32).to_u8())
-            } else if count == 3u32 {
-                out.push(((buf >> 10u32) & 0xFFu32).to_u8())
-                out.push(((buf >> 2u32) & 0xFFu32).to_u8())
-            } else if count == 1u32 {
-                malformed = true
-            }
-            buf = 0u32
-            count = 0u32
-            // Stop at padding (checking if trailing junk exists after whitespace/padding)
-            let eqs: u64 = 1
-            while i < n {
-                let tail = input[i]
-                if tail == '=' {
-                    eqs += 1
-                    if eqs > 2 { malformed = true }
-                } else if !is_ascii_ws(tail) {
-                    // Some real-world mailers concatenate base64 blocks with '=' in between;
-                    // flag malformed and continue decoding if valid base64 resumes.
-                    malformed = true
-                    if b64_char_val(tail) is .Some(_) {
+    if n == 0 {
+        return ([], false)
+    }
+    let cap = (n / 4) * 3 + 3
+    let out: Vec<u8> = Vec.zeroed_u8(cap)
+    let malformed = false
+    let w: u64 = 0
+    {
+        let dst: [u8] = out.view_of_mut()
+        let buf: u32 = 0u32
+        let count: u32 = 0u32
+        let i: u64 = 0
+
+        while i < n {
+            // Fast path: when aligned at quartet boundary, decode whole clean RFC 2045 lines
+            // directly into `dst[w..]` using stdlib's SIMD (<16 x i8>) base64 decoder.
+            if count == 0u32 {
+                // Skip leading CR/LF between lines without extra find_byte2 calls
+                while i < n && (input[i] == '\r' || input[i] == '\n') {
+                    i += 1
+                }
+                if i >= n { break }
+                // Speculative 1-pass fast path for standard 76-col / 64-col MIME Base64 lines:
+                // skips `find_byte2` completely when the line ends at +76 or +64.
+                let spec_len: u64 = if i + 76 <= n && (i + 76 == n || input[i + 76] == '\r' || input[i + 76] == '\n') {
+                    76
+                } else if i + 64 <= n && (i + 64 == n || input[i + 64] == '\r' || input[i + 64] == '\n') {
+                    64
+                } else {
+                    0
+                }
+                if spec_len > 0 && input[i + spec_len - 1] != '=' {
+                    if (try std.enc.base64_decode_into(input[i..i + spec_len], .Standard, mut dst[w..cap])) is .Ok(written) {
+                        w += written
+                        i += spec_len
+                        if i < n && input[i] == '\r' { i += 1 }
+                        if i < n && input[i] == '\n' { i += 1 }
+                        continue
+                    }
+                }
+                let line_end = std.bytes.find_byte2(input, i, n, '\r', '\n')
+                let line_len = line_end - i
+                if line_len >= 16 && (line_len & 3) == 0 {
+                    let last_is_pad = input[line_end - 1] == '='
+                    if (try std.enc.base64_decode_into(input[i..line_end], .Standard, mut dst[w..cap])) is .Ok(written) {
+                        if !last_is_pad {
+                            w += written
+                            i = line_end
+                            if i < n && input[i] == '\r' { i += 1 }
+                            if i < n && input[i] == '\n' { i += 1 }
+                            continue
+                        }
+                        let tail = line_end
+                        while tail < n && is_ascii_ws(input[tail]) {
+                            tail += 1
+                        }
+                        if tail == n {
+                            w += written
+                            break
+                        }
+                        // Trailing non-whitespace after padding: fall back without advancing `w`
+                    }
+                }
+                // Fast 4-byte LUT loop directly into `dst[w..]` for short/unpadded/partial chunks
+                while i + 4 <= n && w + 3 <= cap {
+                    let v0 = B64_LUT[input[i].to_u64()]
+                    let v1 = B64_LUT[input[i + 1].to_u64()]
+                    let v2 = B64_LUT[input[i + 2].to_u64()]
+                    let v3 = B64_LUT[input[i + 3].to_u64()]
+                    if ((v0 | v1 | v2 | v3) & 0xC0u8) == 0u8 {
+                        let triple: u32 = (v0.to_u32() << 18u32)
+                            | (v1.to_u32() << 12u32)
+                            | (v2.to_u32() << 6u32)
+                            | v3.to_u32()
+                        dst[w] = ((triple >> 16u32) & 0xFFu32).to_u8()
+                        dst[w + 1] = ((triple >> 8u32) & 0xFFu32).to_u8()
+                        dst[w + 2] = (triple & 0xFFu32).to_u8()
+                        w += 3
+                        i += 4
+                    } else {
                         break
                     }
                 }
-                i += 1
+                if i >= n { break }
             }
-        } else if !is_ascii_ws(b) {
+
+            let b = input[i]
+            i += 1
+            let v = B64_LUT[b.to_u64()]
+            if v < 64u8 {
+                buf = (buf << 6u32) | v.to_u32()
+                count += 1u32
+                if count == 4u32 && w + 3 <= cap {
+                    dst[w] = ((buf >> 16u32) & 0xFFu32).to_u8()
+                    dst[w + 1] = ((buf >> 8u32) & 0xFFu32).to_u8()
+                    dst[w + 2] = (buf & 0xFFu32).to_u8()
+                    w += 3
+                    buf = 0u32
+                    count = 0u32
+                }
+            } else if v == B64_WS {
+                // Skip ASCII whitespace
+            } else if v == B64_PAD {
+                if count == 2u32 && w < cap {
+                    dst[w] = ((buf >> 4u32) & 0xFFu32).to_u8()
+                    w += 1
+                } else if count == 3u32 && w + 2 <= cap {
+                    dst[w] = ((buf >> 10u32) & 0xFFu32).to_u8()
+                    dst[w + 1] = ((buf >> 2u32) & 0xFFu32).to_u8()
+                    w += 2
+                } else if count == 1u32 {
+                    malformed = true
+                }
+                buf = 0u32
+                count = 0u32
+                let eqs: u64 = 1
+                while i < n {
+                    let tv = B64_LUT[input[i].to_u64()]
+                    if tv == B64_PAD {
+                        eqs += 1
+                        if eqs > 2 { malformed = true }
+                    } else if tv != B64_WS {
+                        malformed = true
+                        if tv < 64u8 {
+                            break
+                        }
+                    }
+                    i += 1
+                }
+            } else {
+                malformed = true
+            }
+        }
+        if count == 2u32 && w < cap {
+            dst[w] = ((buf >> 4u32) & 0xFFu32).to_u8()
+            w += 1
+        } else if count == 3u32 && w + 2 <= cap {
+            dst[w] = ((buf >> 10u32) & 0xFFu32).to_u8()
+            dst[w + 1] = ((buf >> 2u32) & 0xFFu32).to_u8()
+            w += 2
+        } else if count == 1u32 {
             malformed = true
         }
     }
-    if count == 2u32 {
-        out.push(((buf >> 4u32) & 0xFFu32).to_u8())
-    } else if count == 3u32 {
-        out.push(((buf >> 10u32) & 0xFFu32).to_u8())
-        out.push(((buf >> 2u32) & 0xFFu32).to_u8())
-    } else if count == 1u32 {
-        malformed = true
-    }
+    out.truncate(w)
     (out, malformed)
 }
 
@@ -165,22 +267,46 @@ pub fn decode_base64(input: [u8]) -> Vec<u8> {
 /// trailing blanks before EOL) and `=XX` hex escapes. Malformed `=` sequences are preserved verbatim
 /// and reported via the boolean flag.
 pub fn decode_quoted_printable_checked(input: [u8]) -> (Vec<u8>, bool) {
-    let out: Vec<u8> = Vec.with_capacity(input.len())
-    let malformed = false
     let n = input.len()
-    let i: u64 = 0
+    if n == 0 {
+        return ([], false)
+    }
+    let first_eq = std.bytes.find_byte(input, 0, n, '=')
+    if first_eq == n {
+        return (input.to_vec(), false)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if first_eq > 0 {
+        out.push_bytes(input[0..first_eq])
+    }
+    let malformed = false
+    let i = first_eq
     while i < n {
-        let b = input[i]
-        if b == '=' {
-            if i + 2 < n {
-                if hex_val(input[i + 1]) is .Some(hi) && hex_val(input[i + 2]) is .Some(lo) {
-                    out.push((hi << 4u8) | lo)
-                    i += 3
+        // Invariant: input[i] == '='
+        if i + 2 < n {
+            let hi = std.enc.HEX_VALUES[input[i + 1].to_u64()]
+            let lo = std.enc.HEX_VALUES[input[i + 2].to_u64()]
+            if ((hi | lo) & 0xF0u8) == 0u8 {
+                out.push_byte((hi << 4u8) | lo)
+                i += 3
+                if i < n && input[i] == '=' {
                     continue
                 }
+                let next_eq = std.bytes.find_byte(input, i, n, '=')
+                if next_eq > i {
+                    out.push_bytes(input[i..next_eq])
+                }
+                i = next_eq
+                continue
             }
-            // Check soft line break: '=' followed by optional spaces/tabs then '\r\n' or '\n'
-            let j = i + 1
+        }
+        // Check soft line break: '=' followed by optional spaces/tabs then '\r\n' or '\n'
+        let j = i + 1
+        if j < n && input[j] == '\r' && j + 1 < n && input[j + 1] == '\n' {
+            i = j + 2
+        } else if j < n && input[j] == '\n' {
+            i = j + 1
+        } else {
             while j < n && is_blank(input[j]) {
                 j += 1
             }
@@ -191,19 +317,23 @@ pub fn decode_quoted_printable_checked(input: [u8]) -> (Vec<u8>, bool) {
             } else if j == n {
                 // Soft line break truncated at EOF
                 malformed = true
-                i = n
+                break
             } else {
                 // Malformed escape: preserve literal '='
-                out.push('=')
+                out.push_byte('=')
                 malformed = true
                 i += 1
             }
-        } else {
-            out.push(b)
-            i += 1
+        }
+        if i < n && input[i] != '=' {
+            let next_eq = std.bytes.find_byte(input, i, n, '=')
+            if next_eq > i {
+                out.push_bytes(input[i..next_eq])
+            }
+            i = next_eq
         }
     }
-    (out, malformed)
+    (std.bytes.Bytes.into_vec(move out), malformed)
 }
 
 /// Decodes Quoted-Printable (RFC 2045) tolerantly into bytes.
@@ -233,48 +363,64 @@ pub fn Encoding.decode(enc: Encoding, input: [u8]) -> Vec<u8> {
 /// Percent-decodes `input` into raw bytes. Invalid or truncated `%` escapes stay literal
 /// and flag `had_malformed = true`.
 pub fn percent_decode_bytes(input: [u8]) -> (Vec<u8>, bool) {
-    let out: Vec<u8> = Vec.with_capacity(input.len())
-    let malformed = false
     let n = input.len()
-    let i: u64 = 0
+    if n == 0 {
+        return ([], false)
+    }
+    let first_pct = std.bytes.find_byte(input, 0, n, '%')
+    if first_pct == n {
+        return (input.to_vec(), false)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if first_pct > 0 {
+        out.push_bytes(input[0..first_pct])
+    }
+    let malformed = false
+    let i = first_pct
     while i < n {
-        let b = input[i]
-        if b == '%' && i + 2 < n {
-            if hex_val(input[i + 1]) is .Some(hi) && hex_val(input[i + 2]) is .Some(lo) {
-                out.push((hi << 4u8) | lo)
+        if i + 2 < n {
+            let hi = std.enc.HEX_VALUES[input[i + 1].to_u64()]
+            let lo = std.enc.HEX_VALUES[input[i + 2].to_u64()]
+            if ((hi | lo) & 0xF0u8) == 0u8 {
+                out.push_byte((hi << 4u8) | lo)
                 i += 3
-                continue
+            } else {
+                malformed = true
+                out.push_byte('%')
+                i += 1
             }
-            malformed = true
-            out.push(b)
-            i += 1
-        } else if b == '%' {
-            malformed = true
-            out.push(b)
-            i += 1
         } else {
-            out.push(b)
+            malformed = true
+            out.push_byte('%')
             i += 1
         }
+        if i < n && input[i] != '%' {
+            let next_pct = std.bytes.find_byte(input, i, n, '%')
+            if next_pct > i {
+                out.push_bytes(input[i..next_pct])
+            }
+            i = next_pct
+        }
     }
-    (out, malformed)
+    (std.bytes.Bytes.into_vec(move out), malformed)
 }
 
 // ---------------------------------------------------------------------------
 // RFC 2047 Encoded-Words (`=?charset[*lang]?B|Q?payload?=`)
 // ---------------------------------------------------------------------------
 
-priv struct ParsedEncodedWord {
+@derive(Copy)
+priv struct EncodedWordSpan {
     charset_start: u64
     charset_end: u64
+    enc_byte: u8
+    pay_start: u64
+    pay_end: u64
     end_pos: u64
-    decoded: Vec<u8>
 }
 
-/// Attempts to parse one RFC 2047 encoded-word starting at `input[pos]` (where `input[pos..]` starts with `=?`).
-/// Tolerates folded whitespace inside the payload (real-world mailer quirk) and unpadded base64.
-/// Returns `.None` if malformed, leaving the caller to emit bytes verbatim.
-priv fn parse_encoded_word_at(input: [u8], pos: u64, lim: u64) -> Option<ParsedEncodedWord> {
+/// Scans an RFC 2047 encoded-word header + closing `?=` without allocating.
+priv fn scan_encoded_word_at(input: [u8], pos: u64, lim: u64) -> Option<EncodedWordSpan> {
     if pos + 6 >= lim || input[pos] != '=' || input[pos + 1] != '?' {
         return .None
     }
@@ -319,43 +465,79 @@ priv fn parse_encoded_word_at(input: [u8], pos: u64, lim: u64) -> Option<ParsedE
     let j = pay_start
     let found_close = false
     while j + 1 < lim {
-        let b = input[j]
-        if b == '?' && input[j + 1] == '=' {
-            found_close = true
+        let hit = std.bytes.find_byte2(input, j, lim, '?', '\n')
+        if hit + 1 >= lim {
             break
         }
-        if b == '\n' {
-            if j + 1 < lim && is_blank(input[j + 1]) {
-                j += 2
-                continue
+        if input[hit] == '?' {
+            if input[hit + 1] == '=' {
+                j = hit
+                found_close = true
+                break
             }
-            return .None
+            j = hit + 1
+        } else {
+            // '\n'
+            if is_blank(input[hit + 1]) {
+                j = hit + 2
+            } else {
+                return .None
+            }
         }
-        j += 1
     }
     if !found_close {
         return .None
     }
-    let pay_end = j
-    let decoded: Vec<u8> = []
-    if enc_byte == 'Q' {
+    .Some(EncodedWordSpan {
+        charset_start: cs_start,
+        charset_end: cs_end,
+        enc_byte,
+        pay_start,
+        pay_end: j,
+        end_pos: j + 2,
+    })
+}
+
+/// Decodes an RFC 2047 encoded-word payload directly into `dst`.
+/// Returns `false` and rolls back `dst` to its prior length if malformed.
+priv fn decode_encoded_word_payload(input: [u8], span: EncodedWordSpan, mut dst: std.bytes.Bytes) -> bool {
+    let saved = dst.len()
+    let pay_start = span.pay_start
+    let pay_end = span.pay_end
+    if span.enc_byte == 'Q' {
         let k = pay_start
         while k < pay_end {
+            // Bulk-copy literal bytes between '=', '_', '\r', '\n'
+            let lit_start = k
+            while k < pay_end {
+                let c = input[k]
+                if c == '_' || c == '=' || c == '\r' || c == '\n' {
+                    break
+                }
+                k += 1
+            }
+            if k > lit_start {
+                dst.push_bytes(input[lit_start..k])
+            }
+            if k >= pay_end { break }
             let b = input[k]
             if b == '_' {
-                decoded.push(' ')
+                dst.push_byte(' ')
                 k += 1
             } else if b == '=' {
                 if k + 2 < pay_end {
-                    if hex_val(input[k + 1]) is .Some(hi) && hex_val(input[k + 2]) is .Some(lo) {
-                        decoded.push((hi << 4u8) | lo)
+                    let hi = std.enc.HEX_VALUES[input[k + 1].to_u64()]
+                    let lo = std.enc.HEX_VALUES[input[k + 2].to_u64()]
+                    if ((hi | lo) & 0xF0u8) == 0u8 {
+                        dst.push_byte((hi << 4u8) | lo)
                         k += 3
                         continue
                     }
                 }
-                return .None
-            } else if b == '\r' || b == '\n' {
-                // Skip fold CR/LF and its leading indentation blanks
+                dst.truncate(saved)
+                return false
+            } else {
+                // '\r' or '\n': skip fold CR/LF and its leading indentation blanks
                 k += 1
                 if b == '\r' && k < pay_end && input[k] == '\n' {
                     k += 1
@@ -363,79 +545,94 @@ priv fn parse_encoded_word_at(input: [u8], pos: u64, lim: u64) -> Option<ParsedE
                 while k < pay_end && is_blank(input[k]) {
                     k += 1
                 }
-            } else {
-                decoded.push(b)
-                k += 1
             }
         }
-    } else {
-        // Base64 payload: skip folded whitespace, reject non-base64 bytes, allow missing padding
-        let buf: u32 = 0u32
-        let count: u32 = 0u32
-        let saw_pad = false
-        let k = pay_start
-        while k < pay_end {
-            let b = input[k]
-            if b == '\r' || b == '\n' {
-                k += 1
-                if b == '\r' && k < pay_end && input[k] == '\n' {
-                    k += 1
+        return true
+    }
+
+    // Base64 payload: skip folded whitespace, reject non-base64 bytes, allow missing padding
+    let buf: u32 = 0u32
+    let count: u32 = 0u32
+    let saw_pad = false
+    let k = pay_start
+    while k < pay_end {
+        if count == 0u32 && !saw_pad {
+            while k + 4 <= pay_end {
+                let v0 = B64_LUT[input[k].to_u64()]
+                let v1 = B64_LUT[input[k + 1].to_u64()]
+                let v2 = B64_LUT[input[k + 2].to_u64()]
+                let v3 = B64_LUT[input[k + 3].to_u64()]
+                if ((v0 | v1 | v2 | v3) & 0xC0u8) == 0u8 {
+                    let triple: u32 = (v0.to_u32() << 18u32)
+                        | (v1.to_u32() << 12u32)
+                        | (v2.to_u32() << 6u32)
+                        | v3.to_u32()
+                    dst.push_u24_be(triple)
+                    k += 4
+                } else {
+                    break
                 }
-                while k < pay_end && is_blank(input[k]) {
-                    k += 1
-                }
-            } else if b == '=' {
-                saw_pad = true
-                k += 1
-            } else if is_blank(b) {
-                k += 1
-            } else if saw_pad {
-                return .None
-            } else if b64_char_val(b) is .Some(v) {
-                buf = (buf << 6u32) | v
-                count += 1u32
-                if count == 4u32 {
-                    decoded.push(((buf >> 16u32) & 0xFFu32).to_u8())
-                    decoded.push(((buf >> 8u32) & 0xFFu32).to_u8())
-                    decoded.push((buf & 0xFFu32).to_u8())
-                    buf = 0u32
-                    count = 0u32
-                }
-                k += 1
-            } else {
-                return .None
             }
+            if k >= pay_end { break }
         }
-        if count == 2u32 {
-            decoded.push(((buf >> 4u32) & 0xFFu32).to_u8())
-        } else if count == 3u32 {
-            decoded.push(((buf >> 10u32) & 0xFFu32).to_u8())
-            decoded.push(((buf >> 2u32) & 0xFFu32).to_u8())
-        } else if count == 1u32 {
-            return .None
+        let b = input[k]
+        let v = B64_LUT[b.to_u64()]
+        if v < 64u8 {
+            if saw_pad {
+                dst.truncate(saved)
+                return false
+            }
+            buf = (buf << 6u32) | v.to_u32()
+            count += 1u32
+            if count == 4u32 {
+                dst.push_u24_be(buf)
+                buf = 0u32
+                count = 0u32
+            }
+            k += 1
+        } else if b == '\r' || b == '\n' {
+            k += 1
+            if b == '\r' && k < pay_end && input[k] == '\n' {
+                k += 1
+            }
+            while k < pay_end && is_blank(input[k]) {
+                k += 1
+            }
+        } else if v == B64_PAD {
+            saw_pad = true
+            k += 1
+        } else if is_blank(b) {
+            k += 1
+        } else {
+            dst.truncate(saved)
+            return false
         }
     }
-    .Some(ParsedEncodedWord {
-        charset_start: cs_start,
-        charset_end: cs_end,
-        end_pos: pay_end + 2,
-        decoded,
-    })
+    if count == 2u32 {
+        dst.push_byte(((buf >> 4u32) & 0xFFu32).to_u8())
+    } else if count == 3u32 {
+        dst.push_byte(((buf >> 10u32) & 0xFFu32).to_u8())
+        dst.push_byte(((buf >> 2u32) & 0xFFu32).to_u8())
+    } else if count == 1u32 {
+        dst.truncate(saved)
+        return false
+    }
+    true
 }
 
 /// Finds the end of the first RFC 5322 header field (unfolded newline not followed by SP/HTAB).
+@inline
 priv fn first_field_end(bytes: [u8]) -> u64 {
     let n = bytes.len()
     let i: u64 = 0
     while i < n {
-        if bytes[i] == '\n' {
-            if i + 1 < n && is_blank(bytes[i + 1]) {
-                i += 2
-                continue
-            }
-            return i + 1
+        let nl = std.bytes.find_byte(bytes, i, n, '\n')
+        if nl >= n { return n }
+        if nl + 1 < n && is_blank(bytes[nl + 1]) {
+            i = nl + 2
+            continue
         }
-        i += 1
+        return nl + 1
     }
     n
 }
@@ -486,17 +683,70 @@ priv fn push_unfolded_ws(mut out: str, bytes: [u8], start: u64, end: u64) {
     }
 }
 
-/// Unfolds an unstructured header field value and decodes all RFC 2047 encoded-words (`=?charset?B|Q?...?=`).
-/// Whitespace between adjacent encoded-words is elided per RFC 2047 Section 6.2, and consecutive
-/// encoded-words sharing the same charset have their decoded bytes concatenated before charset conversion
-/// so multi-byte characters split across words reassemble intact.
-pub fn decode_rfc2047(raw: [u8]) -> str {
-    let field_end = first_field_end(raw)
-    let (s, e) = trim_fws_range(raw, 0, field_end)
+/// Fast-path check: does `raw[s..e]` contain `"=?"`?
+@inline
+priv fn has_encoded_word_marker(raw: [u8], s: u64, e: u64) -> bool {
+    if e - s < 7 { return false }
+    let eq = std.bytes.find_byte(raw, s, e, '=')
+    while eq + 1 < e {
+        if raw[eq + 1] == '?' {
+            return true
+        }
+        eq = std.bytes.find_byte(raw, eq + 1, e, '=')
+    }
+    false
+}
+
+/// Unfolds `raw[s..e]` (already trimmed and known to contain no `=?` encoded-words) in chunks.
+priv fn unfold_plain_trimmed(raw: [u8], s: u64, e: u64) -> str {
+    let first_nl = std.bytes.find_byte2(raw, s, e, '\r', '\n')
+    if first_nl == e {
+        return std.text.from_utf8_lossy(raw[s..e])
+    }
+    let buf = std.bytes.Bytes.with_capacity(e - s)
+    let i = s
+    let nl = first_nl
+    while i < e {
+        let chunk_end = nl
+        if nl < e {
+            while chunk_end > i && is_blank(raw[chunk_end - 1]) {
+                chunk_end -= 1
+            }
+        }
+        if chunk_end > i {
+            buf.push_bytes(raw[i..chunk_end])
+        }
+        if nl >= e { break }
+        if buf.is_empty() || buf.byte(buf.len() - 1) != ' ' {
+            buf.push_byte(' ')
+        }
+        let brk = raw[nl]
+        i = nl + 1
+        if brk == '\r' && i < e && raw[i] == '\n' {
+            i += 1
+        }
+        while i < e && is_blank(raw[i]) {
+            i += 1
+        }
+        if i < e {
+            nl = std.bytes.find_byte2(raw, i, e, '\r', '\n')
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+/// Internal bounded RFC 2047 decoder for slices already bounded to a single header field.
+priv fn decode_rfc2047_bounded(raw: [u8]) -> str {
+    let (s, e) = trim_fws_range(raw, 0, raw.len())
     if s >= e { return "" }
 
-    let out = std.text.with_capacity(e - s)
-    let ew_buf: Vec<u8> = []
+    // Zero-overhead fast path when there is no "=?" marker at all
+    if !has_encoded_word_marker(raw, s, e) {
+        return unfold_plain_trimmed(raw, s, e)
+    }
+
+    let out = ""
+    let ew_buf = std.bytes.Bytes.with_capacity(e - s)
     let ew_cs_start: u64 = 0
     let ew_cs_end: u64 = 0
     let has_ew_buf = false
@@ -518,38 +768,61 @@ pub fn decode_rfc2047(raw: [u8]) -> str {
             }
             ws_end = i
         } else if b == '=' && i + 1 < e && raw[i + 1] == '?' {
-            if parse_encoded_word_at(raw, i, e) is .Some(word) {
-                // Valid encoded-word!
-                if last_was_ew {
-                    // Discard whitespace between adjacent encoded-words
-                    has_ws = false
-                } else if has_ws {
-                    if has_ew_buf {
-                        let _ = decode_charset_append(raw[ew_cs_start..ew_cs_end], ew_buf.view_of(), mut out)
-                        ew_buf.clear()
-                        has_ew_buf = false
+            let decoded_ok = false
+            let next_i = i
+            if scan_encoded_word_at(raw, i, e) is .Some(span) {
+                let same_cs = has_ew_buf && bytes_eq_ignore_case(raw[ew_cs_start..ew_cs_end], raw[span.charset_start..span.charset_end])
+                if same_cs {
+                    if decode_encoded_word_payload(raw, span, mut ew_buf) {
+                        has_ws = false
+                        last_was_ew = true
+                        next_i = span.end_pos
+                        decoded_ok = true
                     }
-                    push_unfolded_ws(mut out, raw, ws_start, ws_end)
-                    has_ws = false
-                }
-                if has_ew_buf && bytes_eq_ignore_case(raw[ew_cs_start..ew_cs_end], raw[word.charset_start..word.charset_end]) {
-                    for db in word.decoded {
-                        ew_buf.push(db)
+                } else if !has_ew_buf {
+                    if decode_encoded_word_payload(raw, span, mut ew_buf) {
+                        if last_was_ew {
+                            has_ws = false
+                        } else if has_ws {
+                            push_unfolded_ws(mut out, raw, ws_start, ws_end)
+                            has_ws = false
+                        }
+                        ew_cs_start = span.charset_start
+                        ew_cs_end = span.charset_end
+                        has_ew_buf = true
+                        last_was_ew = true
+                        next_i = span.end_pos
+                        decoded_ok = true
                     }
                 } else {
-                    if has_ew_buf {
-                        let _ = decode_charset_append(raw[ew_cs_start..ew_cs_end], ew_buf.view_of(), mut out)
-                        ew_buf.clear()
+                    // Different charset adjacent to an already-buffered encoded-word
+                    let tmp = std.bytes.Bytes.with_capacity(span.pay_end - span.pay_start)
+                    if decode_encoded_word_payload(raw, span, mut tmp) {
+                        if last_was_ew {
+                            has_ws = false
+                        } else if has_ws {
+                            let _ = decode_charset_append(raw[ew_cs_start..ew_cs_end], ew_buf.view_of(), mut out)
+                            ew_buf.clear()
+                            has_ew_buf = false
+                            push_unfolded_ws(mut out, raw, ws_start, ws_end)
+                            has_ws = false
+                        }
+                        if has_ew_buf {
+                            let _ = decode_charset_append(raw[ew_cs_start..ew_cs_end], ew_buf.view_of(), mut out)
+                            ew_buf.clear()
+                        }
+                        ew_cs_start = span.charset_start
+                        ew_cs_end = span.charset_end
+                        ew_buf.push_bytes(tmp.view_of())
+                        has_ew_buf = true
+                        last_was_ew = true
+                        next_i = span.end_pos
+                        decoded_ok = true
                     }
-                    ew_cs_start = word.charset_start
-                    ew_cs_end = word.charset_end
-                    for db in word.decoded {
-                        ew_buf.push(db)
-                    }
-                    has_ew_buf = true
                 }
-                last_was_ew = true
-                i = word.end_pos
+            }
+            if decoded_ok {
+                i = next_i
             } else {
                 // Malformed encoded-word: flush buffered words and held whitespace, emit "=?" literally
                 if has_ew_buf {
@@ -568,8 +841,14 @@ pub fn decode_rfc2047(raw: [u8]) -> str {
         } else {
             // Plain text run up to whitespace or '=?'
             if has_ew_buf {
-                let _ = decode_charset_append(raw[ew_cs_start..ew_cs_end], ew_buf.view_of(), mut out)
-                ew_buf.clear()
+                let cs = Charset.from_label(raw[ew_cs_start..ew_cs_end]) ?? Charset.Utf8
+                if out.is_empty() && cs is .Utf8 {
+                    let taken = std.mem.replace(mut ew_buf, std.bytes.Bytes.new())
+                    out = std.bytes.Bytes.into_str_lossy(move taken)
+                } else {
+                    let _ = cs.decode_append(ew_buf.view_of(), mut out)
+                    ew_buf.clear()
+                }
                 has_ew_buf = false
             }
             if has_ws {
@@ -589,9 +868,22 @@ pub fn decode_rfc2047(raw: [u8]) -> str {
         }
     }
     if has_ew_buf {
-        let _ = decode_charset_append(raw[ew_cs_start..ew_cs_end], ew_buf.view_of(), mut out)
+        let cs = Charset.from_label(raw[ew_cs_start..ew_cs_end]) ?? Charset.Utf8
+        if out.is_empty() && cs is .Utf8 {
+            return std.bytes.Bytes.into_str_lossy(move ew_buf)
+        }
+        let _ = cs.decode_append(ew_buf.view_of(), mut out)
     }
     out
+}
+
+/// Unfolds an unstructured header field value and decodes all RFC 2047 encoded-words (`=?charset?B|Q?...?=`).
+/// Whitespace between adjacent encoded-words is elided per RFC 2047 Section 6.2, and consecutive
+/// encoded-words sharing the same charset have their decoded bytes concatenated before charset conversion
+/// so multi-byte characters split across words reassemble intact.
+pub fn decode_rfc2047(raw: [u8]) -> str {
+    let field_end = first_field_end(raw)
+    decode_rfc2047_bounded(raw[0..field_end])
 }
 
 /// Convenience wrapper for [[decode_rfc2047]] accepting a `str`.

@@ -150,9 +150,7 @@ priv fn html_named_entity(name: str) -> Option<u32> {
     }
 }
 
-/// Decodes a single HTML entity token including `&` and `;` (e.g. `"&ldquo;"`, `"&#x263A;"`).
-pub fn decode_html_entity(token: str) -> Option<u32> {
-    let b: [u8] = token
+priv fn decode_html_entity_bytes(b: [u8]) -> Option<u32> {
     let n = b.len()
     if n < 3 || b[0] != '&' || b[n - 1] != ';' {
         return .None
@@ -164,15 +162,16 @@ pub fn decode_html_entity(token: str) -> Option<u32> {
         if start >= n - 1 { return .None }
         let code: u32 = 0u32
         let i = start
+        let base: u32 = if is_hex { 16u32 } else { 10u32 }
         while i < n - 1 {
             let d = if is_hex {
-                let .Some(hv) = hex_val(b[i]) else { return .None }
+                let hv = std.enc.HEX_VALUES[b[i].to_u64()]
+                if hv >= 16u8 { return .None }
                 hv.to_u32()
             } else {
                 if b[i] < '0' || b[i] > '9' { return .None }
                 (b[i] - '0').to_u32()
             }
-            let base: u32 = if is_hex { 16u32 } else { 10u32 }
             if code > 0x110000u32 {
                 code = 0x110001u32
             } else {
@@ -182,8 +181,29 @@ pub fn decode_html_entity(token: str) -> Option<u32> {
         }
         return .Some(html_numeric_ref(code))
     }
-    let name: view str = token[1..n - 1]
-    html_named_entity(name.to_owned())
+    let name_bytes = b[1..n - 1]
+    let m = name_bytes.len()
+    // Zero-alloc fast path for the most frequent HTML entities
+    if m == 2 {
+        if bytes_eq_literal(name_bytes, "lt") || bytes_eq_literal(name_bytes, "LT") { return .Some(0x003Cu32) }
+        if bytes_eq_literal(name_bytes, "gt") || bytes_eq_literal(name_bytes, "GT") { return .Some(0x003Eu32) }
+    } else if m == 3 {
+        if bytes_eq_literal(name_bytes, "amp") || bytes_eq_literal(name_bytes, "AMP") { return .Some(0x0026u32) }
+        if bytes_eq_literal(name_bytes, "reg") || bytes_eq_literal(name_bytes, "REG") { return .Some(0x00AEu32) }
+    } else if m == 4 {
+        if bytes_eq_literal(name_bytes, "quot") || bytes_eq_literal(name_bytes, "QUOT") { return .Some(0x0022u32) }
+        if bytes_eq_literal(name_bytes, "nbsp") { return .Some(0x00A0u32) }
+        if bytes_eq_literal(name_bytes, "apos") { return .Some(0x0027u32) }
+        if bytes_eq_literal(name_bytes, "copy") || bytes_eq_literal(name_bytes, "COPY") { return .Some(0x00A9u32) }
+    }
+    let name = std.bytes.to_str(name_bytes) ?? { return .None }
+    html_named_entity(name)
+}
+
+/// Decodes a single HTML entity token including `&` and `;` (e.g. `"&ldquo;"`, `"&#x263A;"`).
+pub fn decode_html_entity(token: str) -> Option<u32> {
+    let b: [u8] = token
+    decode_html_entity_bytes(b)
 }
 
 @derive(Eq, Copy)
@@ -201,23 +221,74 @@ priv enum HtmlTag {
 }
 
 priv fn classify_html_tag(name: [u8]) -> HtmlTag {
-    let low = ascii_lower_from_bytes(name)
-    match low {
-        "br" => .Break,
-        "address" | "article" | "aside" | "blockquote" | "caption" | "center"
-            | "dd" | "details" | "div" | "dl" | "dt" | "fieldset" | "figcaption"
-            | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-            | "header" | "hr" | "li" | "main" | "nav" | "ol" | "p" | "pre"
-            | "section" | "summary" | "table" | "tr" | "ul" => .Block,
-        "td" | "th" => .Cell,
-        "head" => .Head,
-        "body" => .Body,
-        "title" => .Title,
-        "style" => .Style,
-        "script" => .Script,
-        "template" => .Template,
-        _ => .None,
+    let n = name.len()
+    if n == 0 || n > 10 { return .None }
+    let c0 = ascii_lower_byte(name[0])
+    if n == 1 {
+        return if c0 == 'p' { .Block } else { .None }
     }
+    if n == 2 {
+        let c1 = ascii_lower_byte(name[1])
+        if c0 == 'b' && c1 == 'r' { return .Break }
+        if c0 == 't' && (c1 == 'd' || c1 == 'h') { return .Cell }
+        if (c0 == 't' && c1 == 'r')
+            || (c0 == 'l' && c1 == 'i')
+            || (c0 == 'u' && c1 == 'l')
+            || (c0 == 'o' && c1 == 'l')
+            || (c0 == 'd' && (c1 == 'd' || c1 == 'l' || c1 == 't'))
+            || (c0 == 'h' && (c1 == 'r' || (c1 >= '1' && c1 <= '6')))
+        {
+            return .Block
+        }
+        return .None
+    }
+    if n == 3 {
+        if bytes_eq_ci_lower(name, "div") || bytes_eq_ci_lower(name, "pre") || bytes_eq_ci_lower(name, "nav") {
+            return .Block
+        }
+        return .None
+    }
+    if n == 4 {
+        if bytes_eq_ci_lower(name, "head") { return .Head }
+        if bytes_eq_ci_lower(name, "body") { return .Body }
+        if bytes_eq_ci_lower(name, "form") || bytes_eq_ci_lower(name, "main") { return .Block }
+        return .None
+    }
+    if n == 5 {
+        if bytes_eq_ci_lower(name, "style") { return .Style }
+        if bytes_eq_ci_lower(name, "title") { return .Title }
+        if bytes_eq_ci_lower(name, "table") || bytes_eq_ci_lower(name, "aside") { return .Block }
+        return .None
+    }
+    if n == 6 {
+        if bytes_eq_ci_lower(name, "script") { return .Script }
+        if bytes_eq_ci_lower(name, "header") || bytes_eq_ci_lower(name, "footer")
+            || bytes_eq_ci_lower(name, "figure") || bytes_eq_ci_lower(name, "center")
+        {
+            return .Block
+        }
+        return .None
+    }
+    if n == 7 {
+        if bytes_eq_ci_lower(name, "section") || bytes_eq_ci_lower(name, "article")
+            || bytes_eq_ci_lower(name, "address") || bytes_eq_ci_lower(name, "caption")
+            || bytes_eq_ci_lower(name, "details") || bytes_eq_ci_lower(name, "summary")
+        {
+            return .Block
+        }
+        return .None
+    }
+    if n == 8 {
+        if bytes_eq_ci_lower(name, "template") { return .Template }
+        if bytes_eq_ci_lower(name, "fieldset") { return .Block }
+        return .None
+    }
+    if n == 10 {
+        if bytes_eq_ci_lower(name, "blockquote") || bytes_eq_ci_lower(name, "figcaption") {
+            return .Block
+        }
+    }
+    .None
 }
 
 priv fn is_markup_start(b: u8) -> bool {
@@ -235,7 +306,8 @@ priv fn is_tag_delim(b: u8) -> bool {
 pub fn html_to_text(input: str) -> str {
     let bytes: [u8] = input
     let n = bytes.len()
-    let out = std.text.with_capacity(n)
+    if n == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
     let in_head = false
     let in_style = false
     let in_script = false
@@ -251,19 +323,8 @@ pub fn html_to_text(input: str) -> str {
         if b == '<' && i + 1 < n && (is_markup_start(bytes[i + 1]) || hidden) {
             // Comment <!-- ... -->
             if i + 3 < n && bytes[i + 1] == '!' && bytes[i + 2] == '-' && bytes[i + 3] == '-' {
-                let j = i + 4
-                while j + 2 < n {
-                    if bytes[j] == '-' && bytes[j + 1] == '-' && bytes[j + 2] == '>' {
-                        j += 3
-                        break
-                    }
-                    j += 1
-                }
-                if j + 2 >= n {
-                    i = n
-                } else {
-                    i = j
-                }
+                let close = std.bytes.find(bytes, i + 4, n, "-->")
+                i = if close < n { close + 3 } else { n }
                 continue
             }
             // Parse tag name
@@ -317,14 +378,14 @@ pub fn html_to_text(input: str) -> str {
                 }
                 .Break => {
                     if !hidden {
-                        std.text.push_byte(mut out, '\n')
+                        out.push_byte('\n')
                         after_space = false
                         new_line = true
                     }
                 }
                 .Block => {
                     if !hidden && !new_line {
-                        std.text.push_byte(mut out, '\n')
+                        out.push_byte('\n')
                         after_space = false
                         new_line = true
                     }
@@ -337,10 +398,12 @@ pub fn html_to_text(input: str) -> str {
                 .None => ()
             }
         } else if hidden {
-            i += 1
+            let next_lt = std.bytes.find_byte(bytes, i + 1, n, '<')
+            i = next_lt
         } else if is_ascii_ws(b) {
             after_space = true
             i += 1
+            while i < n && is_ascii_ws(bytes[i]) { i += 1 }
         } else if b == '&' {
             let start = i
             i += 1
@@ -348,20 +411,19 @@ pub fn html_to_text(input: str) -> str {
                 i += 1
             }
             if after_space && !new_line {
-                std.text.push_byte(mut out, ' ')
+                out.push_byte(' ')
             }
             after_space = false
             new_line = false
             if i < n && bytes[i] == ';' {
                 i += 1
-                let tok = from_utf8_lossy(bytes[start..i])
-                if decode_html_entity(tok) is .Some(cp) {
-                    std.text.push_scalar(mut out, cp)
+                if decode_html_entity_bytes(bytes[start..i]) is .Some(cp) {
+                    let _ = out.push_scalar(cp)
                 } else {
-                    out.push(tok)
+                    out.push_bytes(bytes[start..i])
                 }
             } else {
-                let _ = push_utf8_lossy(mut out, bytes[start..i])
+                out.push_bytes(bytes[start..i])
             }
         } else {
             let start = i
@@ -372,39 +434,39 @@ pub fn html_to_text(input: str) -> str {
                 i += 1
             }
             if after_space && !new_line {
-                std.text.push_byte(mut out, ' ')
+                out.push_byte(' ')
             }
             after_space = false
             new_line = false
-            let _ = push_utf8_lossy(mut out, bytes[start..i])
+            out.push_bytes(bytes[start..i])
         }
     }
-    out
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Converts plain text into HTML wrapped in `<html><body>...</body></html>`, escaping `<`, `>`, `&`,
 /// dropping `\r`, and turning `\n` into `<br/>`.
 pub fn text_to_html(input: str) -> str {
     let bytes: [u8] = input
-    let out = std.text.with_capacity(bytes.len() + 32)
-    out.push("<html><body>")
     let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    out.push_str("<html><body>")
     let i: u64 = 0
     let lit_start: u64 = 0
     while i < n {
         let b = bytes[i]
         if b == '\n' || b == '\r' || b == '<' || b == '>' || b == '&' {
             if i > lit_start {
-                let _ = push_utf8_lossy(mut out, bytes[lit_start..i])
+                out.push_bytes(bytes[lit_start..i])
             }
             if b == '\n' {
-                out.push("<br/>")
+                out.push_str("<br/>")
             } else if b == '<' {
-                out.push("&lt;")
+                out.push_str("&lt;")
             } else if b == '>' {
-                out.push("&gt;")
+                out.push_str("&gt;")
             } else if b == '&' {
-                out.push("&amp;")
+                out.push_str("&amp;")
             }
             i += 1
             lit_start = i
@@ -413,8 +475,8 @@ pub fn text_to_html(input: str) -> str {
         }
     }
     if lit_start < n {
-        let _ = push_utf8_lossy(mut out, bytes[lit_start..n])
+        out.push_bytes(bytes[lit_start..n])
     }
-    out.push("</body></html>")
-    out
+    out.push_str("</body></html>")
+    std.bytes.Bytes.into_str_lossy(move out)
 }

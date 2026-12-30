@@ -336,3 +336,56 @@ test "authentication results rfc8601" {
     assert ar_none.authserv_id == "mx.example.com"
     assert ar_none.results.is_empty()
 }
+
+test "header name case insensitive matching across all known variants" {
+    assert HeaderName.from_str("fRoM") == .From
+    assert HeaderName.from_str("tO") == .To
+    assert HeaderName.from_str("CC") == .Cc
+    assert HeaderName.from_str("bCc") == .Bcc
+    assert HeaderName.from_str("RePlY-tO") == .ReplyTo
+    assert HeaderName.from_str("sEnDeR") == .Sender
+    assert HeaderName.from_str("SUBJECT") == .Subject
+    assert HeaderName.from_str("dAtE") == .Date
+    assert HeaderName.from_str("message-id") == .MessageId
+    assert HeaderName.from_str("IN-REPLY-TO") == .InReplyTo
+    assert HeaderName.from_str("ReFeReNcEs") == .References
+    assert HeaderName.from_str("return-path") == .ReturnPath
+    assert HeaderName.from_str("RECEIVED") == .Received
+    assert HeaderName.from_str("aUtHeNtIcAtIoN-rEsUlTs") == .AuthenticationResults
+    assert HeaderName.from_str("cOnTeNt-TyPe") == .ContentType
+    assert HeaderName.from_str("CONTENT-DISPOSITION") == .ContentDisposition
+    assert HeaderName.from_str("content-transfer-encoding") == .ContentTransferEncoding
+    assert HeaderName.from_str("Content-Id") == .ContentId
+    assert HeaderName.from_str("CONTENT-DESCRIPTION") == .ContentDescription
+    assert HeaderName.from_str("content-location") == .ContentLocation
+    assert HeaderName.from_str("CONTENT-LANGUAGE") == .ContentLanguage
+    assert HeaderName.from_str("mime-version") == .MimeVersion
+    assert HeaderName.from_str("COMMENTS") == .Comments
+    assert HeaderName.from_str("kEyWoRdS") == .Keywords
+    assert HeaderName.from_str("RESENT-DATE") == .ResentDate
+    assert HeaderName.from_str("resent-from") == .ResentFrom
+    assert HeaderName.from_str("Resent-Sender") == .ResentSender
+    assert HeaderName.from_str("RESENT-TO") == .ResentTo
+    assert HeaderName.from_str("resent-cc") == .ResentCc
+    assert HeaderName.from_str("RESENT-BCC") == .ResentBcc
+    assert HeaderName.from_str("resent-message-id") == .ResentMessageId
+    assert HeaderName.from_str("LIST-ARCHIVE") == .ListArchive
+    assert HeaderName.from_str("list-help") == .ListHelp
+    assert HeaderName.from_str("LIST-ID") == .ListId
+    assert HeaderName.from_str("list-owner") == .ListOwner
+    assert HeaderName.from_str("LIST-POST") == .ListPost
+    assert HeaderName.from_str("list-subscribe") == .ListSubscribe
+    assert HeaderName.from_str("LIST-UNSUBSCRIBE") == .ListUnsubscribe
+    assert HeaderName.from_str("delivered-to") == .DeliveredTo
+    assert HeaderName.from_str("DKIM-SIGNATURE") == .DkimSignature
+    assert HeaderName.from_str("arc-authentication-results") == .ArcAuthenticationResults
+    assert HeaderName.from_str("ARC-MESSAGE-SIGNATURE") == .ArcMessageSignature
+    assert HeaderName.from_str("arc-seal") == .ArcSeal
+    assert HeaderName.from_str("RECEIVED-SPF") == .ReceivedSpf
+    assert HeaderName.from_str("auto-submitted") == .AutoSubmitted
+    assert HeaderName.from_str("PRECEDENCE") == .Precedence
+    assert HeaderName.from_str("user-agent") == .UserAgent
+    assert HeaderName.from_str("X-MAILER") == .XMailer
+    assert HeaderName.from_str("x-priority") == .XPriority
+    assert HeaderName.from_str("X-Custom-Foo") == .Other("X-Custom-Foo")
+}
