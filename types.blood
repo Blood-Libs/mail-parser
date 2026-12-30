@@ -602,7 +602,9 @@ priv fn bytes_eq_ignore_case(a: [u8], b: [u8]) -> bool {
     let n = a.len()
     if n != b.len() { return false }
     for i in 0..n {
-        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+        let x = a[i]
+        let y = b[i]
+        if x != y && ascii_lower_byte(x) != ascii_lower_byte(y) {
             return false
         }
     }

@@ -2,6 +2,29 @@
 
 All notable changes to `mail_parser` are documented in this file.
 
+## [0.2.2] - 2026-12-30
+
+### Performance
+- **Hoisted Portable SIMD Base64 decoder (`transfer.blood`):**
+  - Replaced per-line `std.enc.base64_decode_into` calls with an inline portable SIMD (`std.simd.u8x32` + `std.simd.u8x16`, `0 unsafe`) Muła-Lemire decoder (`decode_base64_simd_runs`) that hoists all lookup tables and masks once per body.
+  - Decodes 76-column CRLF/LF MIME lines with `32 + 32 + overlapping 16` SIMD blocks (zero scalar tail), 64-column PEM lines with `32 + 32`, and arbitrary 32/16-byte chunks directly into a pre-sized `Vec.zeroed_u8` buffer (`84/84` BIR loop bounds checks proved).
+- **Fused SIMD Direct-Store Quoted-Printable decoder (`transfer.blood`):**
+  - Replaced `find_byte` + `Bytes.push_bytes`/`push_byte` with a fused `u8x16` SIMD load-scan-store loop writing directly into a pre-sized `Vec.zeroed_u8` buffer alongside the tight `=XX` / `=\r\n` cluster loop (`42/42` BIR loop bounds checks proved), eliminating thousands of per-run `memcpy` and capacity checks.
+- **Unrolled 64-byte SIMD MIME boundary scanner & `Copy`-free `ParseFrame` (`parser.blood`):**
+  - Added an inline 64-byte (`2x u8x32`) portable SIMD `find_nl_dash_dash` scanner fast-gated on `'-'` (`32/32` BIR bounds checks proved), skipping Base64 bodies at 1 vector load/compare per 32 bytes.
+  - Removed owned `boundary: str` from `ParseFrame` (storing `bnd_len`/`bnd_first` and borrowing from `parts[f.part_id].boundary`) and moved `mp_boundary` into `MessagePart`, eliminating per-multipart boundary string clones and drop glue.
+- **SWAR header/MIME dispatch, inline SIMD header line scanning & O(1) root header cache (`parser.blood`, `headers.blood`, `transfer.blood`):**
+  - Replaced `memcmp` literal checks with SWAR `std.bytes.load_u64_le`/`load_u32_le` across `classify_header_name_trimmed` (`36/36` proved), `intern_ct_lower` (`20/20` proved), `intern_param_val_lossy`, `lookup_protocol_bytes`, `is_received_kv_key`, and `eval_received_token`.
+  - Added inline `u8x32` SIMD probes for `:`/`\n` in `parse_header_block` and for `\n` in `find_field_end_from` (`15/15` proved), plus fused fast paths for canonical UTF-8 `text/plain` & `text/html` `Content-Type`, SWAR `Content-Transfer-Encoding` (`base64`, `quoted-printable`, `7bit`, `8bit`), `MIME-Version: 1.0`, and inline `.Raw`/typed header dispatch bypassing `parse_header_form_bounded` 312-byte sret copies.
+  - Added an O(1) private root-header index cache (`idx_subject`, `idx_from`, `idx_to`, `idx_date`, `idx_message_id`) on `Message`, tuned initial `Vec` capacities (`headers`: `10`/`3`, `parts`: `6`, `parse_message_ids_bounded`: `1`, `parse_content_type_bounded`: conditional `1`/`0`), and eliminated double part lookups in `part_decoded`/`part_text`.
+- **Zero-temporary address-list fast path, RFC 2047 stack decoders & HTML scan (`headers.blood`, `transfer.blood`, `html.blood`):**
+  - Added a zero-temporary clean-mailbox fast path in `parse_address_list_bounded` with exact comma-based pre-sizing and `@cold` `parse_address_list_general` fallback.
+  - Added zero-allocation stack decoders (`decode_ew_b64_stack` `45/45` proved, `decode_ew_q_stack` `17/17` proved) for single/multi-word RFC 2047 `B`/`Q` payloads and bulk trailing plain-text flushing.
+  - Accelerated HTML tag-end scanning in `html_to_text` with `std.bytes.find_byte3`/`find_byte` and plain-text fast skips in `html_to_text`/`text_to_html`.
+
+### Testing
+- Added `v0.2.2` regression tests covering 64B/32B-aligned and false-positive MIME boundaries (`--abc` vs `--abcdef`), folded vs flat headers crossing 32B/64B probes, SWAR header/MIME dispatch and O(1) root-header cache (duplicates, missing, nested `message/rfc822`), clean-mailbox vs group/comment/escape address parsing, RFC 2047 stack B/Q + trailing text + ISO-8859-1/Windows-1252, SIMD Base64 (`+`/`/`, irregular wraps, malformed mid-line bytes), SIMD Quoted-Printable across all 16 lane offsets, and HTML quoted attributes.
+
 ## [0.2.1] - 2026-12-30
 
 ### Performance

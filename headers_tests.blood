@@ -460,3 +460,53 @@ test "v0.2.1 fused headers cte interning and quoted lut edge cases" {
     assert ct.param("note") == .Some("a=b \"c\"")
     assert msg.body_text() == .Some("Olá")
 }
+
+test "v0.2.2 swar header classification clean address fast path and fallback" {
+    // Clean fast path: quoted, unquoted plain, RFC 2047 B/Q, bare, empty quotes, folded comma list
+    let al1 = parse_address_list(
+        " \"Ana Silva\" <ana@example.com>,\r\n =?UTF-8?Q?Jo=C3=A3o?= <joao@example.com>, =?UTF-8?B?UmVsYXTDs3Jpbw==?= <rel@example.com>, Bob Jones <bob@example.com>, solo@example.com, \"\" <empty@example.com>, "
+    )
+    let m1 = al1.mailboxes()
+    assert m1.len() == 6
+    assert m1[0].name == .Some("Ana Silva") && m1[0].address == .Some("ana@example.com")
+    assert m1[1].name == .Some("João") && m1[1].address == .Some("joao@example.com")
+    assert m1[2].name == .Some("Relatório") && m1[2].address == .Some("rel@example.com")
+    assert m1[3].name == .Some("Bob Jones") && m1[3].address == .Some("bob@example.com")
+    assert m1[4].name is .None && m1[4].address == .Some("solo@example.com")
+    assert m1[5].name is .None && m1[5].address == .Some("empty@example.com")
+
+    // General fallback triggers: group, comment, escaped quote, quoted local-part, obs-route, bare+name, empty <>
+    let al_grp = parse_address_list(" Engineering Team: \"Alice \\\"A\\\"\" <alice@example.com> (Lead), \"dot.user\"@example.com; ")
+    assert al_grp.has_groups()
+    let mg = al_grp.mailboxes()
+    assert mg.len() == 2
+    assert mg[0].name == .Some("Alice \"A\" (Lead)") && mg[0].address == .Some("alice@example.com")
+    assert mg[1].address == .Some("\"dot.user\"@example.com")
+
+    let al_route = parse_address_list(" <@hop1.example,@hop2.example:dest@example.org>, bare@example.org TrailingName, <> ")
+    let mr = al_route.mailboxes()
+    assert mr.len() == 2
+    assert mr[0].address == .Some("dest@example.org")
+    assert mr[1].address == .Some("bare@example.org") && mr[1].name == .Some("TrailingName")
+
+    // SWAR MIME interning across mixed case and zero-param fast path
+    let .Some(ct_mp) = parse_content_type(" MuLtIpArT/AlTeRnAtIvE; BoUnDaRy=\"b_swar\"") else { assert false; return }
+    assert ct_mp.ctype == "multipart" && ct_mp.subtype == .Some("alternative") && ct_mp.boundary() == .Some("b_swar")
+    let .Some(ct_bin) = parse_content_type(" ApPlIcAtIoN/OcTeT-StReAm; NaMe=\"file.bin\"") else { assert false; return }
+    assert ct_bin.ctype == "application" && ct_bin.subtype == .Some("octet-stream") && ct_bin.name() == .Some("file.bin")
+    let .Some(ct_noparam) = parse_content_type(" TEXT/PLAIN") else { assert false; return }
+    assert ct_noparam.ctype == "text" && ct_noparam.subtype == .Some("plain") && ct_noparam.params.is_empty()
+
+    // SWAR HeaderName canonical + CI parity across known lengths
+    assert HeaderName.from_str("Content-Type") == .ContentType
+    assert HeaderName.from_str("CONTENT-TRANSFER-ENCODING") == .ContentTransferEncoding
+    assert HeaderName.from_str("Content-Disposition") == .ContentDisposition
+    assert HeaderName.from_str("MIME-Version") == .MimeVersion
+    assert HeaderName.from_str("Message-ID") == .MessageId
+    assert HeaderName.from_str("Delivered-To") == .DeliveredTo
+    assert HeaderName.from_str("In-Reply-To") == .InReplyTo
+    assert HeaderName.from_str("Return-Path") == .ReturnPath
+    assert HeaderName.from_str("References") == .References
+    assert HeaderName.from_str("Reply-To") == .ReplyTo
+    assert HeaderName.from_str("X-Mailer") == .XMailer
+}

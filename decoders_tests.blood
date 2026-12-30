@@ -377,3 +377,91 @@ test "v0.2.1 base64 multiline loops qp runs and rfc2047 single word fast paths" 
     assert decode_rfc2047_str("=?UTF-8?B?W0xvdGUgIzA1MF0g?=\r\n =?UTF-8?B?UmVsYXTDs3Jpbw==?=") == "[Lote #050] Relatório"
     assert decode_rfc2047_str("=?UTF-8?Q?bad=ZZ?= ok") == "=?UTF-8?Q?bad=ZZ?= ok"
 }
+
+test "v0.2.2 simd base64 overlapping lines special chars invalid bytes and irregular wraps" {
+    // 76-col line exercising '+', '/', 'A-Z', 'a-z', '0-9' across both u8x32 blocks and overlapping u8x16 at +60
+    let unit12 = "////++++ABCD"
+    let line76 = "${unit12}${unit12}${unit12}${unit12}${unit12}${unit12}////"
+    assert line76.len() == 76
+    let body76_crlf = "${line76}\r\n${line76}\r\n++8=\r\n"
+    let (dec_crlf, bad_crlf) = decode_base64_checked(as_bytes(body76_crlf))
+    assert !bad_crlf
+    assert dec_crlf.len() == 57 * 2 + 2
+    // First 9 decoded bytes of "////++++ABCD": FF FF FF FB EF BE 00 10 83
+    assert dec_crlf[0] == 0xFFu8 && dec_crlf[1] == 0xFFu8 && dec_crlf[2] == 0xFFu8
+    assert dec_crlf[3] == 0xFBu8 && dec_crlf[4] == 0xEFu8 && dec_crlf[5] == 0xBEu8
+    assert dec_crlf[6] == 0x00u8 && dec_crlf[7] == 0x10u8 && dec_crlf[8] == 0x83u8
+    // Overlapping final 4 chars "////" of line 1 at decoded bytes 54..57
+    assert dec_crlf[54] == 0xFFu8 && dec_crlf[55] == 0xFFu8 && dec_crlf[56] == 0xFFu8
+    // Final padded quartet "++8=" -> FB EF
+    assert dec_crlf[114] == 0xFBu8 && dec_crlf[115] == 0xEFu8
+
+    // LF 76-col and LF 64-col must decode identically to CRLF equivalents
+    let body76_lf = "${line76}\n${line76}\n++8=\n"
+    let (dec_lf, bad_lf) = decode_base64_checked(as_bytes(body76_lf))
+    assert !bad_lf && dec_lf == dec_crlf
+
+    let line64 = "${unit12}${unit12}${unit12}${unit12}${unit12}////"
+    assert line64.len() == 64
+    let (dec64_crlf, b64a) = decode_base64_checked(as_bytes("${line64}\r\n${line64}\r\nAQ==\r\n"))
+    let (dec64_lf, b64b) = decode_base64_checked(as_bytes("${line64}\n${line64}\nAQ==\n"))
+    assert !b64a && !b64b && dec64_crlf == dec64_lf && dec64_crlf.len() == 48 * 2 + 1
+    assert dec64_crlf[96] == 0x01u8
+
+    // Irregular line lengths (16, 20, 32, 80) + leading/trailing blank lines
+    let l16 = "QUJDREVGR0hJSktM"
+    let l20 = "TU5PUFFSU1RVVldYWVph"
+    let l32 = "YmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5"
+    let irr = "\r\n${l16}\r\n${l20}\n${l32}\r\n\r\neg==\r\n"
+    let (dec_irr, bad_irr) = decode_base64_checked(as_bytes(irr))
+    assert !bad_irr
+    assert vec_str(dec_irr) == "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+    // Invalid byte inside first 32B, second 32B, and overlapping tail 16B must fail cleanly to tolerant scalar path
+    let bad_mid = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV!d3h5ejAxMjM0\r\n"
+    let (dm, bm) = decode_base64_checked(as_bytes(bad_mid))
+    assert bm && dm.len() == 56
+}
+
+test "v0.2.2 simd quoted printable lane alignments clusters and edge cases" {
+    // Exercise '=' at every offset 0..15 across 16-byte SIMD lanes plus trailing <16-byte tail
+    for pad in 0..16 {
+        let s = ""
+        for _ in 0..pad { s.push("x") }
+        s.push("=3D0123456789abcdef=C3=A9=\r\nEND=21")
+        let (dec, bad) = decode_quoted_printable_checked(as_bytes(s))
+        assert !bad
+        let exp = ""
+        for _ in 0..pad { exp.push("x") }
+        exp.push("=0123456789abcdeféEND!")
+        assert vec_str(dec) == exp
+    }
+
+    // Pure text with no '=' takes zero-decode copy fast path
+    let plain = "0123456789abcdef0123456789abcdef plain text without equals"
+    let (dp, bp) = decode_quoted_printable_checked(as_bytes(plain))
+    assert !bp && vec_str(dp) == plain
+
+    // Malformed '=' and trailing '=' at EOF
+    let (de, be) = decode_quoted_printable_checked(as_bytes("0123456789abcdef=ZZ_tail="))
+    assert be && vec_str(de) == "0123456789abcdef=ZZ_tail"
+}
+
+test "v0.2.2 rfc2047 stack decoders trailing plain text and legacy charsets" {
+    // Single UTF-8 B/Q <= 23B (inline SSO) and > 23B (heap)
+    assert decode_rfc2047_str("=?UTF-8?Q?Ana_Silva?=") == "Ana Silva"
+    assert decode_rfc2047_str("=?UTF-8?B?UmVsYXTDs3Jpbw==?=") == "Relatório"
+    assert decode_rfc2047_str("=?UTF-8?Q?Planejamento_trimestral_de_entregas_e_opera=C3=A7=C3=B5es?=")
+        == "Planejamento trimestral de entregas e operações"
+
+    // Encoded-word + trailing plain text + folded continuation (exercises bulk trailing flush)
+    assert decode_rfc2047_str("=?UTF-8?Q?A=C3=A7=C3=A3o?= (Ref #42)\r\n  continuado")
+        == "Ação (Ref #42) continuado"
+    assert decode_rfc2047_str("=?UTF-8?B?UmVsYXTDs3Jpbw==?= #2026 - Final")
+        == "Relatório #2026 - Final"
+
+    // Adjacent same-charset (mixed case) and cross-charset ISO-8859-1 + Windows-1252 + UTF-8
+    assert decode_rfc2047_str("=?UTF-8?Q?Caf=C3=A9?= =?utf-8?B?IENvbXBsZXRv?=") == "Café Completo"
+    assert decode_rfc2047_str("=?ISO-8859-1?Q?Jos=E9?= =?Windows-1252?Q?_=80_100?= =?UTF-8?Q?_a=C3=A7=C3=A3o?=")
+        == "José € 100 ação"
+}

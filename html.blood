@@ -342,19 +342,20 @@ pub fn html_to_text(input: str) -> str {
                 j += 1
             }
             let name_end = j
-            // Advance to closing '>', respecting quotes
-            let in_quote: u8 = 0u8
+            // Advance to closing '>', respecting quotes via SIMD find_byte3 / find_byte
             while j < n {
-                let c = bytes[j]
-                if in_quote != 0u8 {
-                    if c == in_quote { in_quote = 0u8 }
-                } else if c == '"' || c == '\'' {
-                    in_quote = c
-                } else if c == '>' {
-                    j += 1
+                let hit = std.bytes.find_byte3(bytes, j, n, '>', '"', '\'')
+                if hit >= n {
+                    j = n
                     break
                 }
-                j += 1
+                let c = bytes[hit]
+                if c == '>' {
+                    j = hit + 1
+                    break
+                }
+                let q_end = std.bytes.find_byte(bytes, hit + 1, n, c)
+                j = if q_end < n { q_end + 1 } else { n }
             }
             i = j
             let tag = classify_html_tag(bytes[name_start..name_end])
@@ -433,7 +434,11 @@ pub fn html_to_text(input: str) -> str {
             i += 1
             while i < n {
                 let c = bytes[i]
-                if c == '<' || c == '&' || is_ascii_ws(c) { break }
+                if c <= ' ' {
+                    if is_ascii_ws(c) { break }
+                } else if c == '<' || c == '&' {
+                    break
+                }
                 i += 1
             }
             if after_space && !new_line {
@@ -459,6 +464,10 @@ pub fn text_to_html(input: str) -> str {
     let lit_start: u64 = 0
     while i < n {
         let b = bytes[i]
+        if b > '>' {
+            i += 1
+            continue
+        }
         if b == '\n' || b == '\r' || b == '<' || b == '>' || b == '&' {
             if i > lit_start {
                 out.push_bytes(bytes[lit_start..i])

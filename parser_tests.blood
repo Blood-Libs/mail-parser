@@ -828,3 +828,78 @@ test "mixed case headers preserve raw_name and boundary crlf lf edge cases" {
     assert m_np.body_text() == .Some("Hi")
     assert !m_np.root_part().flags.contains(FLAG_UNTERMINATED)
 }
+
+test "v0.2.2 simd boundary false positives alignment canonical ct and root cache" {
+    // 1. Prefix-colliding boundaries (--abc vs --abcdef), >64B body spans crossing 64B & 32B SIMD lanes,
+    //    nested boundaries sharing the same first byte, >32B custom header name, canonical UTF-8 CT & CTE,
+    //    and duplicate root headers (O(1) cache must return the LAST matching header).
+    let pad64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let raw = cat([
+        "From: \"First\" <first@example.com>\r\n",
+        "From: \"Second\" <second@example.com>\r\n",
+        "To: \"Dest\" <dest@example.com>\r\n",
+        "Subject: First Subject\r\n",
+        "Subject: Second Folded Subject\r\n",
+        " With More Than Thirty Two Bytes Of Continuation Text Here\r\n",
+        "Date: Mon, 01 Jan 2026 08:00:00 +0000\r\n",
+        "Date: Tue, 02 Jan 2026 09:30:00 +0000\r\n",
+        "Message-ID: <old@example.org>\r\n",
+        "Message-ID: <new@example.org>\r\n",
+        "X-Very-Long-Custom-Header-Name-Over-32-Bytes: custom-ok\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"abc\"\r\n",
+        "\r\n",
+        "Preamble with false --abcdef and --- lines\r\n",
+        "--abc\r\n",
+        "Content-Type: multipart/alternative; boundary=\"abcdef\"\r\n",
+        "\r\n",
+        "--abcdef\r\n",
+        "Content-Type: text/plain; charset=\"utf-8\"\r\n",
+        "Content-Transfer-Encoding: 7bit\r\n",
+        "\r\n",
+        "${pad64}\r\n--abcxyz_not_a_boundary\r\n${pad64}\r\n",
+        "--abcdef\r\n",
+        "Content-Type: text/html; charset=UTF-8\r\n",
+        "Content-Transfer-Encoding: 8bit\r\n",
+        "\r\n",
+        "<p><a title=\"1 > 0\" data-q='a > b'>Hello &amp; world</a></p>\r\n",
+        "--abcdef--\r\n",
+        "--abc\r\n",
+        "Content-Type: message/rfc822\r\n",
+        "\r\n",
+        "From: \"Inner\" <inner@example.com>\r\n",
+        "Subject: Inner Subject\r\n",
+        "Message-ID: <inner@example.org>\r\n",
+        "\r\n",
+        "Inner body\r\n",
+        "--abc--\r\n",
+    ])
+    let msg = expect_some(move parse_str(raw), "v022")?
+    // Root cache returns LAST duplicate for Subject, From, Date, Message-ID
+    assert msg.subject() == .Some("Second Folded Subject With More Than Thirty Two Bytes Of Continuation Text Here")
+    assert msg.message_id() == .Some("new@example.org")
+    let fr = expect_some(move msg.from(), "from")?
+    assert expect_some(move fr.first(), "from first")?.address == .Some("second@example.com")
+    let dt = expect_some(move msg.date(), "date")?
+    assert dt.day == 2u8 && dt.hour == 9u8 && dt.minute == 30u8
+    let xh = expect_some(move msg.header("X-Very-Long-Custom-Header-Name-Over-32-Bytes"), "long custom hdr")?
+    assert xh.value.as_text() == .Some("custom-ok")
+
+    // False-positive --abcxyz_not_a_boundary must stay inside the plain body
+    let bt = expect_some(move msg.body_text(), "bt")?
+    assert str_contains(bt, "--abcxyz_not_a_boundary")
+    let bh = expect_some(move msg.body_html(), "bh")?
+    assert html_to_text(bh) == "Hello & world\n"
+    assert text_to_html("a < b > c & d\n") == "<html><body>a &lt; b &gt; c &amp; d<br/></body></html>"
+
+    // Nested message/rfc822 must bypass outer root cache and return its own headers
+    let atts = msg.attachments()
+    assert atts.len() == 1
+    let nested = expect_some(move msg.nested_message(atts[0].id), "nested")?
+    assert nested.subject() == .Some("Inner Subject")
+    assert nested.message_id() == .Some("inner@example.org")
+    let nfr = expect_some(move nested.from(), "nested from")?
+    assert expect_some(move nfr.first(), "nested from first")?.address == .Some("inner@example.com")
+    assert nested.to() is .None
+    assert nested.date() is .None
+}
