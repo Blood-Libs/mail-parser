@@ -320,11 +320,12 @@ pub struct ContentType {
 }
 
 /// Look up a parameter by name (ASCII case-insensitive), returning the last matching value.
+@overflow(wrap)
 pub fn ContentType.param(ct: ContentType, key: str) -> Option<str> {
     let i = ct.params.len()
     while i > 0 {
         i -= 1
-        if str_eq_ignore_case(ct.params[i].name, key) {
+        if ct.params[i].name == key || str_eq_ignore_case(ct.params[i].name, key) {
             return .Some(ct.params[i].value.clone())
         }
     }
@@ -596,6 +597,7 @@ priv fn ascii_upper_byte(b: u8) -> u8 {
 }
 
 @inline
+@overflow(wrap)
 priv fn bytes_eq_ignore_case(a: [u8], b: [u8]) -> bool {
     let n = a.len()
     if n != b.len() { return false }
@@ -609,15 +611,7 @@ priv fn bytes_eq_ignore_case(a: [u8], b: [u8]) -> bool {
 
 @inline
 priv fn bytes_eq_ci_lower(a: [u8], lower_lit: str) -> bool {
-    let lb: [u8] = lower_lit
-    let n = lb.len()
-    if a.len() != n { return false }
-    for i in 0..n {
-        let c = a[i]
-        let lo = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
-        if lo != lb[i] { return false }
-    }
-    true
+    std.bytes.eq_ignore_ascii_case(a, 0, a.len(), lower_lit)
 }
 
 @inline
@@ -638,6 +632,7 @@ priv fn str_eq_ignore_case(a: str, b: str) -> bool {
 }
 
 @inline
+@overflow(wrap)
 priv fn trim_fws_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
     let lim = if end <= data.len() { end } else { data.len() }
     let s = if start <= lim { start } else { lim }
@@ -652,6 +647,7 @@ priv fn trim_fws_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
 }
 
 @inline
+@overflow(wrap)
 priv fn trim_blank_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
     let lim = if end <= data.len() { end } else { data.len() }
     let s = if start <= lim { start } else { lim }
@@ -682,6 +678,7 @@ priv fn push_ascii_slice(mut out: str, ascii: [u8]) {
 
 /// Validates and appends UTF-8 `bytes` to `out`, replacing each maximal subpart of an
 /// ill-formed UTF-8 byte sequence with U+FFFD. Returns `true` if any byte was replaced.
+@overflow(wrap)
 priv fn push_utf8_lossy(mut out: str, bytes: [u8]) -> bool {
     if bytes.is_empty() { return false }
     // Fast path: if the whole slice is valid UTF-8, append in one shot.
@@ -781,6 +778,7 @@ priv fn from_utf8_lossy(bytes: [u8]) -> str {
     std.text.from_utf8_lossy(bytes)
 }
 
+@overflow(wrap)
 priv fn ascii_lower_from_bytes(bytes: [u8]) -> str {
     let n = bytes.len()
     if n == 0 { return "" }

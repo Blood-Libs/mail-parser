@@ -310,12 +310,14 @@ priv struct Delimiter {
 }
 
 @inline
+@overflow(wrap)
 priv fn line_after(raw: [u8], from: u64) -> u64 {
     let n = raw.len()
     let nl = std.bytes.find_byte(raw, from, n, '\n')
     if nl < n { nl + 1 } else { n }
 }
 
+@overflow(wrap)
 priv fn delimiter_at_line(raw: [u8], line: u64, frame_idx: u64, boundary: [u8]) -> Option<Delimiter> {
     let n = raw.len()
     let blen = boundary.len()
@@ -339,6 +341,7 @@ priv fn delimiter_at_line(raw: [u8], line: u64, frame_idx: u64, boundary: [u8]) 
     })
 }
 
+@overflow(wrap)
 priv fn delimiter_mid_line(raw: [u8], from: u64, limit: u64, frame_idx: u64, boundary: [u8]) -> Option<Delimiter> {
     let blen = boundary.len()
     let lim = if limit <= raw.len() { limit } else { raw.len() }
@@ -364,6 +367,7 @@ priv fn delimiter_mid_line(raw: [u8], from: u64, limit: u64, frame_idx: u64, bou
     .None
 }
 
+@overflow(wrap)
 priv fn delimiter_content_end(raw: [u8], delim_line: u64, floor: u64) -> u64 {
     if delim_line <= floor { return floor }
     let end = delim_line
@@ -440,6 +444,7 @@ priv fn resolve_header_form(conf: MessageParser, hname: HeaderName, raw_name: [u
     }
 }
 
+@overflow(wrap)
 priv fn find_open_delimiter_at(frames: Vec<ParseFrame>, base: u64, src: [u8], line: u64) -> Option<Delimiter> {
     if frames.len() <= base { return .None }
     let idx = frames.len()
@@ -456,11 +461,20 @@ priv fn find_open_delimiter_at(frames: Vec<ParseFrame>, base: u64, src: [u8], li
     .None
 }
 
+@overflow(wrap)
 priv fn seek_next_delimiter(frames: Vec<ParseFrame>, base: u64, src: [u8], from: u64) -> Option<Delimiter> {
-    let has_mp = for idx in base..frames.len() {
-        if frames[idx].is_multipart && !frames[idx].boundary.is_empty() { break true }
-    } else {
+    let flen = frames.len()
+    if flen <= base { return .None }
+    let has_mp = if frames[flen - 1].is_multipart && !frames[flen - 1].boundary.is_empty() {
+        true
+    } else if flen == base + 1 {
         false
+    } else {
+        for idx in base..flen - 1 {
+            if frames[idx].is_multipart && !frames[idx].boundary.is_empty() { break true }
+        } else {
+            false
+        }
     }
     if !has_mp { return .None }
     let n = src.len()
@@ -485,20 +499,20 @@ priv fn seek_next_delimiter(frames: Vec<ParseFrame>, base: u64, src: [u8], from:
     .None
 }
 
-/// Returns the static canonical header name literal when `raw` matches exact RFC casing
-/// (zero heap allocation / zero UTF-8 scan / zero clone cost), falling back to lossy UTF-8 otherwise.
 @inline
-priv fn intern_raw_header_name(hname: HeaderName, raw: [u8]) -> str {
-    if !(hname is .Other(_)) {
-        let canon = hname.to_str()
-        let cb: [u8] = canon
-        if std.bytes.eq(raw, cb) {
-            return canon
-        }
+priv fn intern_raw_header_value(raw: [u8]) -> str {
+    let n = raw.len()
+    if n == 9 && bytes_eq_literal(raw, " base64\r\n") { return " base64\r\n" }
+    if n == 19 && bytes_eq_literal(raw, " quoted-printable\r\n") { return " quoted-printable\r\n" }
+    if n == 6 && bytes_eq_literal(raw, " 1.0\r\n") { return " 1.0\r\n" }
+    if n == 7 {
+        if bytes_eq_literal(raw, " 7bit\r\n") { return " 7bit\r\n" }
+        if bytes_eq_literal(raw, " 8bit\r\n") { return " 8bit\r\n" }
     }
     from_utf8_lossy(raw)
 }
 
+@overflow(wrap)
 priv fn parse_header_block(
     conf: MessageParser,
     frames: Vec<ParseFrame>,
@@ -507,7 +521,9 @@ priv fn parse_header_block(
     offset: u64,
     mut total_headers: u64,
 ) -> HeaderBlockResult {
-    let init_cap: u64 = if frames.len() <= base + 1 { 12 } else { 4 }
+    let has_open_mp = frames.len() > base + 1 || (frames.len() > base && frames[base].is_multipart)
+    let has_custom = !conf.custom_headers.is_empty()
+    let init_cap: u64 = if !has_open_mp { 12 } else { 4 }
     let headers: Vec<Header> = Vec.with_capacity(init_cap)
     let content_type: Option<ContentType> = .None
     let content_disposition: Option<ContentType> = .None
@@ -520,7 +536,7 @@ priv fn parse_header_block(
 
     while line < n {
         // Check if an open multipart boundary cuts the header block
-        if line + 1 < n && src[line] == '-' && src[line + 1] == '-' {
+        if has_open_mp && line + 1 < n && src[line] == '-' && src[line + 1] == '-' {
             if find_open_delimiter_at(frames, base, src, line) is .Some(d) {
                 return HeaderBlockResult {
                     body: d.line,
@@ -534,24 +550,12 @@ priv fn parse_header_block(
                 }
             }
         }
-        // Check blank line
+        // Fast blank-line & printable-start checks (avoids space-skip loop on ~99% of lines)
+        let first_b = src[line]
         let s = line
-        while s < n && is_header_line_space(src[s]) { s += 1 }
-        if s >= n {
+        if first_b == '\r' && line + 1 < n && src[line + 1] == '\n' {
             return HeaderBlockResult {
-                body: n,
-                term: .Eof,
-                headers,
-                content_type,
-                content_disposition,
-                encoding,
-                unknown_encoding,
-                skipped,
-            }
-        }
-        if src[s] == '\n' {
-            return HeaderBlockResult {
-                body: s + 1,
+                body: line + 2,
                 term: .Blank,
                 headers,
                 content_type,
@@ -561,19 +565,60 @@ priv fn parse_header_block(
                 skipped,
             }
         }
-        // Find unfolded end of this header field
+        if first_b == '\n' {
+            return HeaderBlockResult {
+                body: line + 1,
+                term: .Blank,
+                headers,
+                content_type,
+                content_disposition,
+                encoding,
+                unknown_encoding,
+                skipped,
+            }
+        }
+        if first_b <= ' ' {
+            while s < n && is_header_line_space(src[s]) { s += 1 }
+            if s >= n {
+                return HeaderBlockResult {
+                    body: n,
+                    term: .Eof,
+                    headers,
+                    content_type,
+                    content_disposition,
+                    encoding,
+                    unknown_encoding,
+                    skipped,
+                }
+            }
+            if src[s] == '\n' {
+                return HeaderBlockResult {
+                    body: s + 1,
+                    term: .Blank,
+                    headers,
+                    content_type,
+                    content_disposition,
+                    encoding,
+                    unknown_encoding,
+                    skipped,
+                }
+            }
+        }
+        // Find ':' or '\n' FIRST before scanning folded continuations (avoids scanning header name twice)
         let field_start = s
-        let field_end = field_start + first_field_end(src[field_start..n])
-        // Find ':' before first '\n'
         let k = field_start
-        while k < field_end && src[k] == ':' { k += 1 }
-        let hit = std.bytes.find_byte2(src, k, field_end, ':', '\n')
-        if hit >= field_end || src[hit] == '\n' {
+        if src[k] == ':' {
+            while k < n && src[k] == ':' { k += 1 }
+        }
+        let hit = std.bytes.find_byte2(src, k, n, ':', '\n')
+        if hit >= n || src[hit] == '\n' {
             // Line without ':' (e.g. mbox "From ..." envelope line or stray junk): skip this line
-            line = if hit < field_end { hit + 1 } else { field_end }
+            line = if hit < n { hit + 1 } else { n }
             continue
         }
         let col_pos = hit
+        let val_start = col_pos + 1
+        let field_end = val_start + first_field_end(src[val_start..n])
         let name_end = col_pos
         while name_end > field_start && is_blank(src[name_end - 1]) {
             name_end -= 1
@@ -582,36 +627,52 @@ priv fn parse_header_block(
             line = field_end
             continue
         }
-        let val_start = col_pos + 1
         if !skipped && field_end <= block_limit && total_headers < conf.max_headers {
             let raw_name_slice = src[field_start..name_end]
             let raw_val_slice = src[val_start..field_end]
-            let hname = HeaderName.from_bytes(raw_name_slice)
-            let form = resolve_header_form(conf, hname, raw_name_slice)
-            let hval = parse_header_form_bounded(form, raw_val_slice)
-            match hname {
+            let (hname, raw_name, def_form) = classify_header_name_trimmed(raw_name_slice)
+            let hval: HeaderValue = match hname {
                 .ContentType => {
-                    if hval.as_content_type() is .Some(ct) {
-                        content_type = .Some(ct)
+                    if parse_content_type_bounded(raw_val_slice) is .Some(ct) {
+                        content_type = .Some(ct.clone())
+                        HeaderValue.ContentType(move ct)
+                    } else {
+                        HeaderValue.Empty
                     }
                 }
                 .ContentDisposition => {
-                    if hval.as_content_type() is .Some(cd) {
-                        content_disposition = .Some(cd)
+                    if parse_content_type_bounded(raw_val_slice) is .Some(cd) {
+                        content_disposition = .Some(cd.clone())
+                        HeaderValue.ContentType(move cd)
+                    } else {
+                        HeaderValue.Empty
                     }
                 }
                 .ContentTransferEncoding => {
-                    let (enc, known) = parse_transfer_encoding(raw_val_slice)
+                    let (enc, known, text_opt) = parse_transfer_encoding_with_text(raw_val_slice)
                     encoding = enc
                     unknown_encoding = !known
+                    if text_opt is .Some(t) {
+                        HeaderValue.Text(t)
+                    } else {
+                        HeaderValue.Text(decode_rfc2047_bounded(raw_val_slice))
+                    }
                 }
-                _ => ()
+                _ => {
+                    let form = if has_custom {
+                        resolve_header_form(conf, hname, raw_name_slice)
+                    } else if hname is .Other(_) {
+                        conf.unknown_headers
+                    } else {
+                        def_form
+                    }
+                    parse_header_form_bounded(form, raw_val_slice)
+                }
             }
-            let raw_name = intern_raw_header_name(hname, raw_name_slice)
             headers.push(Header {
                 name: move hname,
                 raw_name: move raw_name,
-                raw_value: from_utf8_lossy(raw_val_slice),
+                raw_value: intern_raw_header_value(raw_val_slice),
                 value: move hval,
                 offset_field: field_start,
                 offset_start: val_start,
@@ -646,11 +707,12 @@ priv fn get_source_bytes(raw: Vec<u8>, decoded_sources: Vec<Vec<u8>>, source_ind
     }
 }
 
+@overflow(wrap)
 priv fn ct_has_nonempty_param(ct: ContentType, key: str) -> bool {
     let i = ct.params.len()
     while i > 0 {
         i -= 1
-        if str_eq_ignore_case(ct.params[i].name, key) {
+        if ct.params[i].name == key || str_eq_ignore_case(ct.params[i].name, key) {
             return !ct.params[i].value.is_empty()
         }
     }
@@ -852,6 +914,7 @@ priv fn unwind_frames(
 
 /// Core iterative parser implementation supporting full MIME trees, nested `message/rfc822`,
 /// and headers-only mode.
+@overflow(wrap)
 priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Option<Message> {
     let raw = input.to_vec()
     let decoded_sources: Vec<Vec<u8>> = []
@@ -1019,7 +1082,6 @@ priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Opti
 
         let mclass = classify_mime(block.content_type, parent_mime)
         let disp = classify_disposition(block.content_disposition)
-        let has_name = part_has_name(block.content_type, block.content_disposition)
         let mp_boundary: Option<str> = if mclass.is_multipart {
             if block.content_type is .Some(ct) { ct.boundary() } else { .None }
         } else {
@@ -1352,6 +1414,7 @@ priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Opti
             }
         } else {
             // Regular leaf part classification
+            let has_name = part_has_name(parts[part_id].content_type, parts[part_id].content_disposition)
             let (kind, role, is_inl, in_t, in_h, is_att) = classify_leaf_part(
                 mut frames[cur_top],
                 mut messages[cur_msg_id],
@@ -1530,6 +1593,7 @@ pub fn Message.header_by_name(msg: Message, name: HeaderName) -> Option<Header> 
     .None
 }
 
+@overflow(wrap)
 priv fn last_header_text(msg: Message, name: HeaderName) -> Option<str> {
     let hdrs = msg.headers()
     let i = hdrs.len()
@@ -1542,6 +1606,7 @@ priv fn last_header_text(msg: Message, name: HeaderName) -> Option<str> {
     .None
 }
 
+@overflow(wrap)
 priv fn last_header_text_list(msg: Message, name: HeaderName) -> Vec<str> {
     let hdrs = msg.headers()
     let i = hdrs.len()
@@ -1554,6 +1619,7 @@ priv fn last_header_text_list(msg: Message, name: HeaderName) -> Vec<str> {
     []
 }
 
+@overflow(wrap)
 priv fn last_header_address(msg: Message, name: HeaderName) -> Option<AddressList> {
     let hdrs = msg.headers()
     let i = hdrs.len()
@@ -1566,6 +1632,7 @@ priv fn last_header_address(msg: Message, name: HeaderName) -> Option<AddressLis
     .None
 }
 
+@overflow(wrap)
 priv fn last_header_datetime(msg: Message, name: HeaderName) -> Option<DateTime> {
     let hdrs = msg.headers()
     let i = hdrs.len()
@@ -1769,13 +1836,18 @@ pub fn Message.part_decoded_len(msg: Message, part_id: u64) -> u64 {
 }
 
 /// Resolves a part's declared charset without cloning the parameter string.
+@overflow(wrap)
 priv fn resolve_part_charset(p: MessagePart) -> (Charset, bool) {
     if p.content_type is .Some(ct) {
         let i = ct.params.len()
         while i > 0 {
             i -= 1
-            if str_eq_ignore_case(ct.params[i].name, "charset") {
-                if Charset.from_label_str(ct.params[i].value) is .Some(known_cs) {
+            if ct.params[i].name == "charset" || str_eq_ignore_case(ct.params[i].name, "charset") {
+                let v = ct.params[i].value
+                if v == "utf-8" || v == "UTF-8" {
+                    return (Charset.Utf8, false)
+                }
+                if Charset.from_label_str(v) is .Some(known_cs) {
                     return (known_cs, false)
                 }
                 return (Charset.Utf8, true)
@@ -1888,6 +1960,7 @@ pub fn Message.body_html(msg: Message) -> Option<str> {
 }
 
 /// Returns all non-inline attachment parts of the active message.
+@overflow(wrap)
 pub fn Message.attachments(msg: Message) -> Vec<MessagePart> {
     let ids = active_entry(msg).attachments.view_of()
     let out: Vec<MessagePart> = Vec.with_capacity(ids.len())
@@ -1900,6 +1973,7 @@ pub fn Message.attachments(msg: Message) -> Vec<MessagePart> {
 }
 
 /// Returns all inline attachment parts (e.g. `multipart/related` CID images, `Content-Disposition: inline`).
+@overflow(wrap)
 pub fn Message.inline_attachments(msg: Message) -> Vec<MessagePart> {
     let ids = active_entry(msg).inline_attachments.view_of()
     let out: Vec<MessagePart> = Vec.with_capacity(ids.len())

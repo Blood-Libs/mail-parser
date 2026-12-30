@@ -2,6 +2,20 @@
 
 All notable changes to `mail_parser` are documented in this file.
 
+## [0.2.1] - 2026-12-30
+
+### Performance
+- **Header block & MIME dispatch (`parser.blood`, `headers.blood`):**
+  - Fused canonical RFC-cased header name dispatch (`classify_header_name_trimmed`) returning `(HeaderName, static_raw_name, default_form)` in a single pass with zero heap allocations.
+  - Inverted `parse_header_block` to locate `:` / `\n` before scanning folded continuations (eliminating double scans of header names), added printable-start & blank-line fast paths, fused `Content-Transfer-Encoding` parsing + interned text output, interned common `raw_value` literals (`" base64\r\n"`, `" quoted-printable\r\n"`, `" 7bit\r\n"`, `" 8bit\r\n"`, `" 1.0\r\n"`) and `"1.0"` (`MIME-Version`), deferred `part_has_name` to leaf parts, and fast-pathed `seek_next_delimiter` & `resolve_part_charset`.
+  - Rewrote `parse_received_bounded` as a single-pass zero-allocation streaming parser using a 256-byte `REC_CHAR_LUT` (eliminating the `;` pre-scan and heap `Vec<RecToken>`), with `std.bytes.eq` fast checks before case-insensitive comparison and fast TLS1_2/TLS1_3 matching.
+  - Added 256-byte lookup tables (`ADDR_BYTE_LUT`, `ADDR_ANGLE_LUT`, `QUOTED_SCAN_LUT`, `CT_TOKEN_STOP_LUT`, `CT_KEY_STOP_LUT`) across address-list and `Content-Type`/`Content-Disposition` parsers, tracked `*` and `=?` in-pass to eliminate secondary scans, interned `"utf-8"`/`"UTF-8"` parameter values, and prioritized `std.bytes.eq` before `std.bytes.eq_ignore_ascii_case`.
+- **Dates, RFC 2047, Base64 & Quoted-Printable (`datetime.blood`, `transfer.blood`):**
+  - Added a straight-line zero-tokenizer fast path in `parse_date_bytes_bounded` for canonical RFC 5322 dates (`[Dow, ]D[D] Mon YYYY HH:MM[:SS] ±HHMM`), moving the general parser to `@cold`.
+  - Added a single-encoded-word zero-`Bytes` stack SIMD Base64 fast path and `=?UTF-8?B|Q?` prefix fast check in `decode_rfc2047_bounded` without re-scanning multi-word headers.
+  - Added tight inner loops for consecutive 76/64-column MIME Base64 lines in `decode_base64_checked` and consecutive `=XX=YY` UTF-8 hex escapes + `=\r\n` soft line breaks in `decode_quoted_printable_checked`.
+- **Zero-trap arithmetic (`parser.blood`, `headers.blood`, `transfer.blood`, `datetime.blood`, `charset.blood`, `html.blood`, `types.blood`):** Applied `@overflow(wrap)` across all provably bounded parsing and decoding hot loops.
+
 ## [0.2.0] - 2026-12-30
 
 ### Performance

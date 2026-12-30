@@ -389,3 +389,74 @@ test "header name case insensitive matching across all known variants" {
     assert HeaderName.from_str("x-priority") == .XPriority
     assert HeaderName.from_str("X-Custom-Foo") == .Other("X-Custom-Foo")
 }
+
+test "v0.2.1 rfc5322 date fast path and fallback parity" {
+    // Canonical RFC 5322 fast path (2-digit day, 1-digit day, no Dow, no seconds)
+    let d1 = DateTime.parse_rfc822("Mon, 22 Feb 2026 09:43:37 -0300")
+    assert d1 == .Some(DateTime { year: 2026u16, month: 2u8, day: 22u8, hour: 9u8, minute: 43u8, second: 37u8, tz_before_gmt: true, tz_hour: 3u8, tz_minute: 0u8 })
+    let d2 = DateTime.parse_rfc822("  5 Nov 2025 04:05 +0530  \r\n")
+    assert d2 == .Some(DateTime { year: 2025u16, month: 11u8, day: 5u8, hour: 4u8, minute: 5u8, second: 0u8, tz_before_gmt: false, tz_hour: 5u8, tz_minute: 30u8 })
+    // Fallback paths: trailing comment, named TZ, obs 2-digit year, semicolon prefix
+    let d3 = DateTime.parse_rfc822("Tue, 14 Apr 2026 12:00:00 +0000 (UTC)")
+    assert d3 == .Some(DateTime { year: 2026u16, month: 4u8, day: 14u8, hour: 12u8, minute: 0u8, second: 0u8, tz_before_gmt: false, tz_hour: 0u8, tz_minute: 0u8 })
+    let d4 = DateTime.parse_rfc822("Wed, 3 Jun 26 18:20:10 BRT")
+    assert d4 == .Some(DateTime { year: 2026u16, month: 6u8, day: 3u8, hour: 18u8, minute: 20u8, second: 10u8, tz_before_gmt: true, tz_hour: 3u8, tz_minute: 0u8 })
+    let d5 = DateTime.parse_rfc822("ignored; Thu, 1 Jan 2026 00:00:01 -0000")
+    assert d5 == .Some(DateTime { year: 2026u16, month: 1u8, day: 1u8, hour: 0u8, minute: 0u8, second: 1u8, tz_before_gmt: true, tz_hour: 0u8, tz_minute: 0u8 })
+    // Bad day-of-week before comma must fall back safely without crashing
+    assert DateTime.parse_rfc822("Xyz, not a date") is .None
+}
+
+test "v0.2.1 streaming received parser long headers quotes and mixed case" {
+    // Long Received header with > 35 tokens (streaming path handles unlimited tokens with 0 alloc)
+    let long_rec = " from mail.sender.example ([198.51.100.42]) (a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30) by mx.dest.example with ESMTPS id id999 (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384); Mon, 22 Feb 2026 09:43:37 -0300"
+    let .Some(r1) = parse_received(long_rec) else { assert false; return }
+    assert r1.from == .Some(.Name("mail.sender.example"))
+    assert r1.from_ip == .Some("198.51.100.42")
+    assert r1.by == .Some(.Name("mx.dest.example"))
+    assert r1.with == .Some(.Esmtps)
+    assert r1.id == .Some("id999")
+    assert r1.tls_version == .Some(.TlsV1_3)
+    assert r1.tls_cipher == .Some("TLS_AES_256_GCM_SHA384")
+    assert r1.date is .Some(_)
+
+    // Quoted semicolon inside Received triggers parse_received_quoted fallback
+    let quoted_rec = " from \"semi;host\" ([203.0.113.7]) by mx.example.com with ESMTP id q42; Tue, 23 Mar 2026 10:50:50 -0300"
+    let .Some(r2) = parse_received(quoted_rec) else { assert false; return }
+    assert r2.from_ip == .Some("203.0.113.7")
+    assert r2.by == .Some(.Name("mx.example.com"))
+    assert r2.with == .Some(.Esmtp)
+    assert r2.id == .Some("q42")
+    assert r2.date is .Some(_)
+
+    // Mixed-case keywords + date-only Received
+    let mixed_rec = " FROM host1.example BY host2.example WITH esmtps FOR <user@example.com>; Wed, 24 Apr 2026 11:57:03 +0000"
+    let .Some(r3) = parse_received(mixed_rec) else { assert false; return }
+    assert r3.from == .Some(.Name("host1.example"))
+    assert r3.by == .Some(.Name("host2.example"))
+    assert r3.with == .Some(.Esmtps)
+    assert r3.for_addr == .Some("user@example.com")
+    assert r3.date is .Some(_)
+
+    let date_only = " ; Mon, 22 Feb 2026 09:43:37 -0300"
+    let .Some(r4) = parse_received(date_only) else { assert false; return }
+    assert r4.from is .None && r4.date is .Some(_)
+}
+
+test "v0.2.1 fused headers cte interning and quoted lut edge cases" {
+    let raw_mail = "from: \"Ana \\\"B.\\\"\" <ana@example.com>, \"=?UTF-8?Q?Jo=C3=A3o?=\" <joao@example.com>\r\nMIME-Version: 1.0\r\ncontent-type: TEXT/PLAIN; CHARSET=\"UTF-8\"; note=\"a=b \\\"c\\\"\"\r\nContent-Transfer-Encoding: BASE64 (comment)\r\n\r\nT2zDoQ==\r\n"
+    let .Some(msg) = parse_str(raw_mail) else { assert false; return }
+    assert msg.mime_version() == .Some("1.0")
+    let .Some(fr) = msg.from() else { assert false; return }
+    let mbs = fr.mailboxes()
+    assert mbs.len() == 2
+    assert mbs[0].name == .Some("Ana \"B.\"")
+    assert mbs[0].address == .Some("ana@example.com")
+    assert mbs[1].name == .Some("João")
+    assert mbs[1].address == .Some("joao@example.com")
+    let .Some(ct) = msg.content_type() else { assert false; return }
+    assert ct.ctype == "text" && ct.subtype == .Some("plain")
+    assert ct.charset() == .Some("UTF-8")
+    assert ct.param("note") == .Some("a=b \"c\"")
+    assert msg.body_text() == .Some("Olá")
+}

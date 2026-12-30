@@ -241,6 +241,8 @@ pub fn DateTime.to_rfc3339(dt: DateTime) -> str {
 // RFC 3339 parser
 // ---------------------------------------------------------------------------
 
+@inline
+@overflow(wrap)
 priv fn two_ascii_digits(a: u8, b: u8) -> Option<u8> {
     if a >= '0' && a <= '9' && b >= '0' && b <= '9' {
         .Some((a - '0') * 10u8 + (b - '0'))
@@ -250,6 +252,7 @@ priv fn two_ascii_digits(a: u8, b: u8) -> Option<u8> {
 }
 
 /// Parses an RFC 3339 date-time string (e.g. `2021-11-20T14:22:01-08:00` or `2021-11-20T22:22:01Z`).
+@overflow(wrap)
 pub fn DateTime.parse_rfc3339(input: str) -> Option<DateTime> {
     let b: [u8] = input
     let n = b.len()
@@ -303,36 +306,68 @@ pub fn DateTime.parse_rfc3339(input: str) -> Option<DateTime> {
 // RFC 5322 / 2822 / 822 & legacy date parser
 // ---------------------------------------------------------------------------
 
+@inline
+@overflow(wrap)
+priv fn month_from_3bytes(b0: u8, b1: u8, b2: u8) -> u8 {
+    let c0 = b0 | 0x20u8
+    let c1 = b1 | 0x20u8
+    let c2 = b2 | 0x20u8
+    if c0 == 'j' {
+        if c1 == 'a' && c2 == 'n' { return 1u8 }
+        if c1 == 'u' {
+            if c2 == 'n' { return 6u8 }
+            if c2 == 'l' { return 7u8 }
+        }
+    } else if c0 == 'f' && c1 == 'e' && c2 == 'b' {
+        return 2u8
+    } else if c0 == 'm' && c1 == 'a' {
+        if c2 == 'r' { return 3u8 }
+        if c2 == 'y' { return 5u8 }
+    } else if c0 == 'a' {
+        if c1 == 'p' && c2 == 'r' { return 4u8 }
+        if c1 == 'u' && c2 == 'g' { return 8u8 }
+    } else if c0 == 's' && c1 == 'e' && c2 == 'p' {
+        return 9u8
+    } else if c0 == 'o' && c1 == 'c' && c2 == 't' {
+        return 10u8
+    } else if c0 == 'n' && c1 == 'o' && c2 == 'v' {
+        return 11u8
+    } else if c0 == 'd' && c1 == 'e' && c2 == 'c' {
+        return 12u8
+    }
+    0u8
+}
+
+@inline
+@overflow(wrap)
+priv fn is_dow_3bytes(b0: u8, b1: u8, b2: u8) -> bool {
+    let c0 = b0 | 0x20u8
+    let c1 = b1 | 0x20u8
+    let c2 = b2 | 0x20u8
+    if c0 == 's' {
+        (c1 == 'u' && c2 == 'n') || (c1 == 'a' && c2 == 't')
+    } else if c0 == 'm' {
+        c1 == 'o' && c2 == 'n'
+    } else if c0 == 't' {
+        (c1 == 'u' && c2 == 'e') || (c1 == 'h' && c2 == 'u')
+    } else if c0 == 'w' {
+        c1 == 'e' && c2 == 'd'
+    } else if c0 == 'f' {
+        c1 == 'r' && c2 == 'i'
+    } else {
+        false
+    }
+}
+
+@overflow(wrap)
 priv fn month_from_name(word: [u8]) -> Option<u8> {
     let n = word.len()
     if n < 3 || n > 9 { return .None }
-    let c0 = ascii_lower_byte(word[0])
     if n == 3 {
-        let c1 = ascii_lower_byte(word[1])
-        let c2 = ascii_lower_byte(word[2])
-        if c0 == 'j' {
-            if c1 == 'a' && c2 == 'n' { return .Some(1u8) }
-            if c1 == 'u' && c2 == 'n' { return .Some(6u8) }
-            if c1 == 'u' && c2 == 'l' { return .Some(7u8) }
-        } else if c0 == 'f' && c1 == 'e' && c2 == 'b' {
-            return .Some(2u8)
-        } else if c0 == 'm' && c1 == 'a' {
-            if c2 == 'r' { return .Some(3u8) }
-            if c2 == 'y' { return .Some(5u8) }
-        } else if c0 == 'a' {
-            if c1 == 'p' && c2 == 'r' { return .Some(4u8) }
-            if c1 == 'u' && c2 == 'g' { return .Some(8u8) }
-        } else if c0 == 's' && c1 == 'e' && c2 == 'p' {
-            return .Some(9u8)
-        } else if c0 == 'o' && c1 == 'c' && c2 == 't' {
-            return .Some(10u8)
-        } else if c0 == 'n' && c1 == 'o' && c2 == 'v' {
-            return .Some(11u8)
-        } else if c0 == 'd' && c1 == 'e' && c2 == 'c' {
-            return .Some(12u8)
-        }
-        return .None
+        let m = month_from_3bytes(word[0], word[1], word[2])
+        return if m != 0u8 { .Some(m) } else { .None }
     }
+    let c0 = ascii_lower_byte(word[0])
     if c0 == 'j' {
         if bytes_eq_ci_lower(word, "january") { return .Some(1u8) }
         if bytes_eq_ci_lower(word, "june") { return .Some(6u8) }
@@ -446,6 +481,7 @@ priv fn named_tz_offset(word: [u8]) -> Option<(bool, u8, u8)> {
 }
 
 @inline
+@overflow(wrap)
 priv fn parse_u32_digits(bytes: [u8]) -> Option<u32> {
     if bytes.is_empty() || bytes.len() > 6 { return .None }
     let val: u32 = 0u32
@@ -456,6 +492,7 @@ priv fn parse_u32_digits(bytes: [u8]) -> Option<u32> {
     .Some(val)
 }
 
+@overflow(wrap)
 priv fn parse_numeric_tz(tok: [u8]) -> Option<(bool, u8, u8)> {
     let n = tok.len()
     if n < 2 || n > 6 { return .None }
@@ -495,6 +532,7 @@ priv fn parse_numeric_tz(tok: [u8]) -> Option<(bool, u8, u8)> {
     }
 }
 
+@overflow(wrap)
 priv fn parse_hms_token(tok: [u8]) -> Option<(u8, u8, u8)> {
     // Expects HH:MM or HH:MM:SS (1 or 2 digits per component)
     let n = tok.len()
@@ -529,8 +567,121 @@ priv fn parse_hms_token(tok: [u8]) -> Option<(u8, u8, u8)> {
     .Some((h_val.to_u8(), m_val.to_u8(), s_val.to_u8()))
 }
 
-/// Zero-allocation RFC 5322 / 2822 / 822 & legacy date parser on a pre-bounded field slice.
+/// Straight-line fast path for canonical RFC 5322 dates:
+/// `[Dow, ]D[D] Mon YYYY HH:MM[:SS] (+|-)HHMM` with zero stack-array init or tokenization.
+/// Falls back to `parse_date_bytes_slow` for comments, legacy layouts, named TZs, or `;`.
+@overflow(wrap)
 priv fn parse_date_bytes_bounded(raw: [u8]) -> Option<DateTime> {
+    let lim = raw.len()
+    let i: u64 = 0
+    while i < lim && is_ascii_ws(raw[i]) { i += 1 }
+    // Optional `Dow, `
+    if i + 4 < lim && raw[i + 3] == ',' {
+        if !is_dow_3bytes(raw[i], raw[i + 1], raw[i + 2]) {
+            return parse_date_bytes_slow(raw)
+        }
+        i += 4
+        while i < lim && is_ascii_ws(raw[i]) { i += 1 }
+    }
+    // Need at least `D Mon YYYY HH:MM +0000` (22 bytes)
+    if i + 22 <= lim {
+        let d0 = raw[i]
+        if d0 >= '0' && d0 <= '9' {
+            let day_val: u8 = d0 - '0'
+            i += 1
+            if i < lim && raw[i] >= '0' && raw[i] <= '9' {
+                day_val = day_val * 10u8 + (raw[i] - '0')
+                i += 1
+            }
+            if i < lim && is_ascii_ws(raw[i]) {
+                i += 1
+                while i < lim && is_ascii_ws(raw[i]) { i += 1 }
+                // 3-letter month + ws
+                if i + 4 < lim && is_ascii_ws(raw[i + 3]) {
+                    let mon = month_from_3bytes(raw[i], raw[i + 1], raw[i + 2])
+                    if mon != 0u8 {
+                        i += 4
+                        while i < lim && is_ascii_ws(raw[i]) { i += 1 }
+                        // 4-digit year + ws
+                        if i + 5 < lim && is_ascii_ws(raw[i + 4]) {
+                            let y0 = raw[i]
+                            let y1 = raw[i + 1]
+                            let y2 = raw[i + 2]
+                            let y3 = raw[i + 3]
+                            if y0 >= '1' && y0 <= '9' && y1 >= '0' && y1 <= '9' && y2 >= '0' && y2 <= '9' && y3 >= '0' && y3 <= '9' {
+                                let year_u16: u16 = (y0 - '0').to_u16() * 1000u16
+                                    + (y1 - '0').to_u16() * 100u16
+                                    + (y2 - '0').to_u16() * 10u16
+                                    + (y3 - '0').to_u16()
+                                i += 5
+                                while i < lim && is_ascii_ws(raw[i]) { i += 1 }
+                                // HH:MM[:SS] + ws
+                                if i + 5 < lim && raw[i + 2] == ':' {
+                                    let h0 = raw[i]
+                                    let h1 = raw[i + 1]
+                                    let m0 = raw[i + 3]
+                                    let m1 = raw[i + 4]
+                                    if h0 >= '0' && h0 <= '9' && h1 >= '0' && h1 <= '9' && m0 >= '0' && m0 <= '9' && m1 >= '0' && m1 <= '9' {
+                                        let hh: u8 = (h0 - '0') * 10u8 + (h1 - '0')
+                                        let mm: u8 = (m0 - '0') * 10u8 + (m1 - '0')
+                                        let ss: u8 = 0u8
+                                        let ok_time = true
+                                        i += 5
+                                        if i < lim && raw[i] == ':' {
+                                            if i + 3 <= lim && raw[i + 1] >= '0' && raw[i + 1] <= '9' && raw[i + 2] >= '0' && raw[i + 2] <= '9' {
+                                                ss = (raw[i + 1] - '0') * 10u8 + (raw[i + 2] - '0')
+                                                i += 3
+                                            } else {
+                                                ok_time = false
+                                            }
+                                        }
+                                        if ok_time && i < lim && is_ascii_ws(raw[i]) {
+                                            i += 1
+                                            while i < lim && is_ascii_ws(raw[i]) { i += 1 }
+                                            // (+|-)HHMM followed only by trailing ws
+                                            if i + 5 <= lim && (raw[i] == '+' || raw[i] == '-') {
+                                                let neg = raw[i] == '-'
+                                                let z0 = raw[i + 1]
+                                                let z1 = raw[i + 2]
+                                                let z2 = raw[i + 3]
+                                                let z3 = raw[i + 4]
+                                                if z0 >= '0' && z0 <= '9' && z1 >= '0' && z1 <= '9' && z2 >= '0' && z2 <= '9' && z3 >= '0' && z3 <= '9' {
+                                                    let tzh: u8 = ((z0 - '0') * 10u8 + (z1 - '0')) % 24u8
+                                                    let tzm: u8 = ((z2 - '0') * 10u8 + (z3 - '0')) % 60u8
+                                                    i += 5
+                                                    while i < lim && is_ascii_ws(raw[i]) { i += 1 }
+                                                    if i == lim {
+                                                        return .Some(DateTime {
+                                                            year: year_u16,
+                                                            month: mon,
+                                                            day: day_val,
+                                                            hour: hh,
+                                                            minute: mm,
+                                                            second: ss,
+                                                            tz_before_gmt: neg,
+                                                            tz_hour: tzh,
+                                                            tz_minute: tzm,
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    parse_date_bytes_slow(raw)
+}
+
+/// Zero-allocation RFC 5322 / 2822 / 822 & legacy date parser fallback on a pre-bounded field slice.
+@cold
+@overflow(wrap)
+priv fn parse_date_bytes_slow(raw: [u8]) -> Option<DateTime> {
     let lim = raw.len()
     let starts: [u64; 16] = [0; 16]
     let ends: [u64; 16] = [0; 16]

@@ -543,6 +543,7 @@ priv const IBM850_TABLE: [u16; 128] = [
 // Label normalization and lookup (WHATWG / IANA / MIME aliases)
 // ---------------------------------------------------------------------------
 
+@overflow(wrap)
 priv fn normalize_charset_label_trimmed(raw: [u8]) -> str {
     let n = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -563,6 +564,7 @@ priv fn normalize_charset_label_trimmed(raw: [u8]) -> str {
 /// Resolves a MIME or WHATWG charset label (ASCII case-insensitive) to a [[Charset]].
 /// Following WHATWG and `stalwartlabs/mail-parser`, `iso-8859-1`, `latin1` and `us-ascii`
 /// map to `Charset.Windows1252` (superset for bytes 0x80..0x9F, identical on 0x00..0x7F and 0xA0..0xFF).
+@overflow(wrap)
 pub fn Charset.from_label(label: [u8]) -> Option<Charset> {
     let (s, e) = trim_fws_range(label, 0, label.len())
     if s >= e { return .None }
@@ -652,6 +654,7 @@ pub fn Charset.from_label_str(label: str) -> Option<Charset> {
 // Decoders
 // ---------------------------------------------------------------------------
 
+@overflow(wrap)
 priv fn decode_single_byte_append(table: [u16; 128], bytes: [u8], mut out: str) -> bool {
     let n = bytes.len()
     let i: u64 = 0
@@ -674,6 +677,7 @@ priv fn decode_single_byte_append(table: [u16; 128], bytes: [u8], mut out: str) 
     malformed
 }
 
+@overflow(wrap)
 priv fn decode_utf16_endian_append(bytes: [u8], is_be: bool, mut out: str) -> bool {
     let n = bytes.len()
     let malformed = false
@@ -737,6 +741,7 @@ priv fn utf7_b64_val(b: u8) -> Option<u32> {
     }
 }
 
+@overflow(wrap)
 priv fn decode_utf7_append(bytes: [u8], mut out: str) -> bool {
     let n = bytes.len()
     let i: u64 = 0
@@ -821,6 +826,7 @@ priv fn charset_is_ascii_superset(cs: Charset) -> bool {
 
 /// Decodes `bytes` from charset `cs` into UTF-8 and appends to `out`.
 /// Returns `true` if any invalid/unmappable byte sequence was encountered.
+@overflow(wrap)
 pub fn Charset.decode_append(cs: Charset, bytes: [u8], mut out: str) -> bool {
     if bytes.is_empty() { return false }
     match cs {

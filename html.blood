@@ -150,6 +150,7 @@ priv fn html_named_entity(name: str) -> Option<u32> {
     }
 }
 
+@overflow(wrap)
 priv fn decode_html_entity_bytes(b: [u8]) -> Option<u32> {
     let n = b.len()
     if n < 3 || b[0] != '&' || b[n - 1] != ';' {
@@ -220,6 +221,7 @@ priv enum HtmlTag {
     Body,
 }
 
+@overflow(wrap)
 priv fn classify_html_tag(name: [u8]) -> HtmlTag {
     let n = name.len()
     if n == 0 || n > 10 { return .None }
@@ -303,6 +305,7 @@ priv fn is_tag_delim(b: u8) -> bool {
 
 /// Converts HTML into readable plain text: strips tags, `<head>`, `<style>`, `<script>`, `<template>`,
 /// and comments; converts `<br>` and block elements to newlines; decodes HTML entities; collapses whitespace.
+@overflow(wrap)
 pub fn html_to_text(input: str) -> str {
     let bytes: [u8] = input
     let n = bytes.len()
@@ -446,6 +449,7 @@ pub fn html_to_text(input: str) -> str {
 
 /// Converts plain text into HTML wrapped in `<html><body>...</body></html>`, escaping `<`, `>`, `&`,
 /// dropping `\r`, and turning `\n` into `<br/>`.
+@overflow(wrap)
 pub fn text_to_html(input: str) -> str {
     let bytes: [u8] = input
     let n = bytes.len()

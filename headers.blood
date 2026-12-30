@@ -8,11 +8,9 @@ priv const MAX_CONTENT_PARAMS: u64 = 1000
 // HeaderName lookup and canonicalization
 // ---------------------------------------------------------------------------
 
-/// Parses a raw header field name (ASCII case-insensitive) into a [[HeaderName]] without allocating
-/// for any of the 49 known RFC 5322 / MIME / trace / auth header names.
-pub fn HeaderName.from_bytes(raw: [u8]) -> HeaderName {
-    let (s, e) = trim_blank_range(raw, 0, raw.len())
-    let sub = raw[s..e]
+/// Parses a blank-trimmed raw header field name (ASCII case-insensitive) into a [[HeaderName]].
+@overflow(wrap)
+priv fn header_name_from_trimmed(sub: [u8]) -> HeaderName {
     let n = sub.len()
     if n == 0 { return .Other("") }
     let c0 = ascii_lower_byte(sub[0])
@@ -103,6 +101,123 @@ pub fn HeaderName.from_bytes(raw: [u8]) -> HeaderName {
         if c0 == 'a' && bytes_eq_ci_lower(sub, "arc-authentication-results") { return .ArcAuthenticationResults }
     }
     .Other(from_utf8_lossy(sub))
+}
+
+@cold
+priv fn classify_header_name_ci(sub: [u8]) -> (HeaderName, str, HeaderForm) {
+    let hname = header_name_from_trimmed(sub)
+    let form = default_header_form(hname)
+    let raw_name = match hname {
+        .Other(s) => s.clone(),
+        _ => from_utf8_lossy(sub),
+    }
+    (move hname, move raw_name, form)
+}
+
+/// Fused single-dispatch header-name classifier for `parse_header_block`:
+/// matches canonical RFC-cased header names directly (zero alloc, single pass returning
+/// `(HeaderName, static_raw_name, default_form)`), falling back to case-insensitive lookup.
+@overflow(wrap)
+priv fn classify_header_name_trimmed(sub: [u8]) -> (HeaderName, str, HeaderForm) {
+    let n = sub.len()
+    if n == 0 { return (.Other(""), "", .Raw) }
+    let b0 = sub[0]
+    if n == 12 {
+        if b0 == 'C' && bytes_eq_literal(sub, "Content-Type") { return (.ContentType, "Content-Type", .ContentType) }
+        if b0 == 'M' && bytes_eq_literal(sub, "MIME-Version") { return (.MimeVersion, "MIME-Version", .Raw) }
+        if b0 == 'D' && bytes_eq_literal(sub, "Delivered-To") { return (.DeliveredTo, "Delivered-To", .Raw) }
+        if b0 == 'R' && bytes_eq_literal(sub, "Received-SPF") { return (.ReceivedSpf, "Received-SPF", .Raw) }
+        if b0 == 'L' && bytes_eq_literal(sub, "List-Archive") { return (.ListArchive, "List-Archive", .Addresses) }
+    } else if n == 25 {
+        if b0 == 'C' && bytes_eq_literal(sub, "Content-Transfer-Encoding") {
+            return (.ContentTransferEncoding, "Content-Transfer-Encoding", .Text)
+        }
+    } else if n == 19 {
+        if b0 == 'C' {
+            if bytes_eq_literal(sub, "Content-Disposition") { return (.ContentDisposition, "Content-Disposition", .ContentType) }
+            if bytes_eq_literal(sub, "Content-Description") { return (.ContentDescription, "Content-Description", .Text) }
+        }
+    } else if n == 4 {
+        if b0 == 'F' && bytes_eq_literal(sub, "From") { return (.From, "From", .Addresses) }
+        if b0 == 'D' && bytes_eq_literal(sub, "Date") { return (.Date, "Date", .Date) }
+    } else if n == 2 {
+        if b0 == 'T' && sub[1] == 'o' { return (.To, "To", .Addresses) }
+        if b0 == 'C' && sub[1] == 'c' { return (.Cc, "Cc", .Addresses) }
+    } else if n == 8 {
+        if b0 == 'R' {
+            if bytes_eq_literal(sub, "Received") { return (.Received, "Received", .Received) }
+            if bytes_eq_literal(sub, "Reply-To") { return (.ReplyTo, "Reply-To", .Addresses) }
+        } else if b0 == 'X' && bytes_eq_literal(sub, "X-Mailer") {
+            return (.XMailer, "X-Mailer", .Raw)
+        } else if b0 == 'C' && bytes_eq_literal(sub, "Comments") {
+            return (.Comments, "Comments", .Text)
+        } else if b0 == 'K' && bytes_eq_literal(sub, "Keywords") {
+            return (.Keywords, "Keywords", .CommaList)
+        } else if b0 == 'A' && bytes_eq_literal(sub, "ARC-Seal") {
+            return (.ArcSeal, "ARC-Seal", .Raw)
+        }
+    } else if n == 7 {
+        if b0 == 'S' && bytes_eq_literal(sub, "Subject") { return (.Subject, "Subject", .Text) }
+        if b0 == 'L' && bytes_eq_literal(sub, "List-ID") { return (.ListId, "List-ID", .Addresses) }
+    } else if n == 10 {
+        if b0 == 'M' && bytes_eq_literal(sub, "Message-ID") { return (.MessageId, "Message-ID", .MessageIds) }
+        if b0 == 'R' {
+            if bytes_eq_literal(sub, "References") { return (.References, "References", .MessageIds) }
+            if bytes_eq_literal(sub, "Resent-Bcc") { return (.ResentBcc, "Resent-Bcc", .Addresses) }
+        }
+        if b0 == 'C' && bytes_eq_literal(sub, "Content-ID") { return (.ContentId, "Content-ID", .MessageIds) }
+        if b0 == 'L' && bytes_eq_literal(sub, "List-Owner") { return (.ListOwner, "List-Owner", .Addresses) }
+        if b0 == 'U' && bytes_eq_literal(sub, "User-Agent") { return (.UserAgent, "User-Agent", .Raw) }
+        if b0 == 'X' && bytes_eq_literal(sub, "X-Priority") { return (.XPriority, "X-Priority", .Raw) }
+        if b0 == 'P' && bytes_eq_literal(sub, "Precedence") { return (.Precedence, "Precedence", .Raw) }
+    } else if n == 11 {
+        if b0 == 'I' && bytes_eq_literal(sub, "In-Reply-To") { return (.InReplyTo, "In-Reply-To", .MessageIds) }
+        if b0 == 'R' {
+            if bytes_eq_literal(sub, "Return-Path") { return (.ReturnPath, "Return-Path", .MessageIds) }
+            if bytes_eq_literal(sub, "Resent-Date") { return (.ResentDate, "Resent-Date", .Date) }
+            if bytes_eq_literal(sub, "Resent-From") { return (.ResentFrom, "Resent-From", .Addresses) }
+        }
+    } else if n == 3 {
+        if b0 == 'B' && bytes_eq_literal(sub, "Bcc") { return (.Bcc, "Bcc", .Addresses) }
+    } else if n == 6 {
+        if b0 == 'S' && bytes_eq_literal(sub, "Sender") { return (.Sender, "Sender", .Addresses) }
+    } else if n == 9 {
+        if b0 == 'R' {
+            if bytes_eq_literal(sub, "Resent-To") { return (.ResentTo, "Resent-To", .Addresses) }
+            if bytes_eq_literal(sub, "Resent-Cc") { return (.ResentCc, "Resent-Cc", .Addresses) }
+        } else if b0 == 'L' {
+            if bytes_eq_literal(sub, "List-Help") { return (.ListHelp, "List-Help", .Addresses) }
+            if bytes_eq_literal(sub, "List-Post") { return (.ListPost, "List-Post", .Addresses) }
+        }
+    } else if n == 13 {
+        if b0 == 'R' && bytes_eq_literal(sub, "Resent-Sender") { return (.ResentSender, "Resent-Sender", .Addresses) }
+    } else if n == 14 {
+        if b0 == 'D' && bytes_eq_literal(sub, "DKIM-Signature") { return (.DkimSignature, "DKIM-Signature", .Raw) }
+        if b0 == 'L' && bytes_eq_literal(sub, "List-Subscribe") { return (.ListSubscribe, "List-Subscribe", .Addresses) }
+        if b0 == 'A' && bytes_eq_literal(sub, "Auto-Submitted") { return (.AutoSubmitted, "Auto-Submitted", .Raw) }
+    } else if n == 16 {
+        if b0 == 'C' {
+            if bytes_eq_literal(sub, "Content-Location") { return (.ContentLocation, "Content-Location", .Text) }
+            if bytes_eq_literal(sub, "Content-Language") { return (.ContentLanguage, "Content-Language", .CommaList) }
+        }
+        if b0 == 'L' && bytes_eq_literal(sub, "List-Unsubscribe") { return (.ListUnsubscribe, "List-Unsubscribe", .Addresses) }
+    } else if n == 17 {
+        if b0 == 'R' && bytes_eq_literal(sub, "Resent-Message-ID") { return (.ResentMessageId, "Resent-Message-ID", .MessageIds) }
+    } else if n == 21 {
+        if b0 == 'A' && bytes_eq_literal(sub, "ARC-Message-Signature") { return (.ArcMessageSignature, "ARC-Message-Signature", .Raw) }
+    } else if n == 22 {
+        if b0 == 'A' && bytes_eq_literal(sub, "Authentication-Results") { return (.AuthenticationResults, "Authentication-Results", .AuthResults) }
+    } else if n == 26 {
+        if b0 == 'A' && bytes_eq_literal(sub, "ARC-Authentication-Results") { return (.ArcAuthenticationResults, "ARC-Authentication-Results", .AuthResults) }
+    }
+    classify_header_name_ci(sub)
+}
+
+/// Parses a raw header field name (ASCII case-insensitive) into a [[HeaderName]] without allocating
+/// for any of the 49 known RFC 5322 / MIME / trace / auth header names.
+pub fn HeaderName.from_bytes(raw: [u8]) -> HeaderName {
+    let (s, e) = trim_blank_range(raw, 0, raw.len())
+    header_name_from_trimmed(raw[s..e])
 }
 
 pub fn HeaderName.from_str(name: str) -> HeaderName {
@@ -197,7 +312,13 @@ priv fn parse_header_form_bounded(form: HeaderForm, slice: [u8]) -> HeaderValue 
         .Ignore => .Empty,
         .Raw => {
             let (s, e) = trim_fws_range(slice, 0, slice.len())
-            if s >= e { .Empty } else { .Text(from_utf8_lossy(slice[s..e])) }
+            if s >= e {
+                .Empty
+            } else if e - s == 3 && bytes_eq_literal(slice[s..e], "1.0") {
+                .Text("1.0")
+            } else {
+                .Text(from_utf8_lossy(slice[s..e]))
+            }
         }
         .Text => .Text(decode_rfc2047_bounded(slice)),
         .Addresses => {
@@ -247,6 +368,7 @@ priv fn is_bare_ws(b: u8) -> bool {
     is_ascii_ws(b) || b == '>'
 }
 
+@overflow(wrap)
 priv fn parse_message_ids_bounded(raw: [u8]) -> Vec<str> {
     let lim = raw.len()
     let out: Vec<str> = []
@@ -293,6 +415,7 @@ pub fn parse_message_ids(raw: [u8]) -> Vec<str> {
 // Comma-separated list parser (Keywords, Content-Language)
 // ---------------------------------------------------------------------------
 
+@overflow(wrap)
 priv fn parse_comma_list_bounded(raw: [u8]) -> Vec<str> {
     let lim = raw.len()
     let out: Vec<str> = []
@@ -421,6 +544,7 @@ priv fn trim_owned_str(move s: str) -> str {
 }
 
 /// Unescapes quoted-string contents (`\"`, `\\`), unfolds newlines, and decodes RFC 2047 words inside.
+@overflow(wrap)
 priv fn decode_quoted_display(raw: [u8], has_special: bool) -> str {
     if !has_special {
         return decode_rfc2047_bounded(raw)
@@ -447,6 +571,7 @@ priv fn decode_quoted_display(raw: [u8], has_special: bool) -> str {
 }
 
 /// Unescapes comment text (`\)`, `\\`), unfolds newlines, and decodes RFC 2047 words inside.
+@overflow(wrap)
 priv fn decode_comment_text(raw: [u8]) -> str {
     let n = raw.len()
     if n == 0 { return "" }
@@ -486,23 +611,29 @@ priv fn decode_comment_text(raw: [u8]) -> str {
     decode_rfc2047_bounded(tmp.view_of())
 }
 
+@inline
+@overflow(wrap)
 priv fn finalize_mailbox(move name_buf: str, move comment_buf: str, move addr_buf: str) -> Option<Mailbox> {
     let name = trim_owned_str(move name_buf)
-    let comment = trim_owned_str(move comment_buf)
     let addr = trim_owned_str(move addr_buf)
-    let final_name: Option<str> = if !name.is_empty() && !comment.is_empty() {
-        let combined = std.text.with_capacity(name.len() + comment.len() + 3)
-        combined.push(name)
-        combined.push(" (")
-        combined.push(comment)
-        std.text.push_byte(mut combined, ')')
-        .Some(move combined)
-    } else if !name.is_empty() {
-        .Some(move name)
-    } else if !comment.is_empty() {
-        .Some(move comment)
+    let final_name: Option<str> = if comment_buf.is_empty() {
+        if !name.is_empty() { .Some(move name) } else { .None }
     } else {
-        .None
+        let comment = trim_owned_str(move comment_buf)
+        if !name.is_empty() && !comment.is_empty() {
+            let combined = std.text.with_capacity(name.len() + comment.len() + 3)
+            combined.push(name)
+            combined.push(" (")
+            combined.push(comment)
+            std.text.push_byte(mut combined, ')')
+            .Some(move combined)
+        } else if !name.is_empty() {
+            .Some(move name)
+        } else if !comment.is_empty() {
+            .Some(move comment)
+        } else {
+            .None
+        }
     }
     let final_addr: Option<str> = if !addr.is_empty() { .Some(move addr) } else { .None }
     if final_name is .None && final_addr is .None {
@@ -588,9 +719,73 @@ priv fn parse_angle_addr_slow(raw: [u8], mut i: u64, lim: u64, mut comment_buf: 
     }
 }
 
+// Lookup table for fast address-list scanning:
+//   0 = normal token char, 1 = '@', 2 = ASCII ws, 3 = special delimiter ('"', '(', '<', ':', ',', ';')
+priv const ADDR_BYTE_LUT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 3, 0, 0, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// Lookup table for fast `<user@host>` angle-addr scanning:
+//   0 = clean char, 1 = '>', 2 = slow char ('"', '(', '\\', ws)
+priv const ADDR_ANGLE_LUT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// Lookup table for fast quoted-string scanning (Content-Type/Disposition & Address display names):
+//   0 = normal safe byte, 1 = '"', 2 = '\\' / '\r' / '\n', 3 = '='
+priv const QUOTED_SCAN_LUT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@overflow(wrap)
 priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
     let lim = raw.len()
-    let items: Vec<Address> = []
+    let items: Vec<Address> = Vec.with_capacity(2)
 
     let in_group = false
     let group_name: Option<str> = .None
@@ -611,22 +806,20 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
         if b == '"' {
             // Check if this is a quoted local-part before '@' (e.g. "john.doe"@example.com)
             let j = i + 1
-            let esc = false
             let saw_special = false
+            let saw_ew = false
             while j < lim {
-                let c = raw[j]
-                if esc {
-                    esc = false
+                let qcls = QUOTED_SCAN_LUT[raw[j].to_u64()]
+                if qcls == 0u8 {
                     j += 1
-                } else if c == '\\' {
-                    esc = true
-                    saw_special = true
-                    j += 1
-                } else if c == '"' {
+                } else if qcls == 1u8 {
                     break
-                } else {
-                    if c == '\r' || c == '\n' { saw_special = true }
+                } else if qcls == 3u8 {
+                    if j + 1 < lim && raw[j + 1] == '?' { saw_ew = true }
                     j += 1
+                } else {
+                    saw_special = true
+                    if raw[j] == '\\' && j + 1 < lim { j += 2 } else { j += 1 }
                 }
             }
             if j + 1 < lim && raw[j] == '"' && raw[j + 1] == '@' {
@@ -650,7 +843,12 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
                     tok_has_at = false
                 }
                 let q_end = if j < lim { j } else { lim }
-                let q_dec = decode_quoted_display(raw[i + 1..q_end], saw_special)
+                let q_dec = if !saw_special && !saw_ew {
+                    let (qs, qe) = trim_fws_range(raw, i + 1, q_end)
+                    if qs >= qe { "" } else { from_utf8_lossy(raw[qs..qe]) }
+                } else {
+                    decode_quoted_display(raw[i + 1..q_end], saw_special)
+                }
                 if !q_dec.is_empty() {
                     if name_buf.is_empty() {
                         name_buf = move q_dec
@@ -711,18 +909,17 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
             i += 1
             // Fast path: clean <user@host> without quotes, comments, whitespace, or obs-route
             let a_start = i
-            let fast_clean = true
+            let fast_clean = i < lim && raw[i] != '@'
             let j = i
-            while j < lim {
-                let c = raw[j]
-                if c == '>' {
-                    break
+            if fast_clean {
+                while j < lim {
+                    let cls = ADDR_ANGLE_LUT[raw[j].to_u64()]
+                    if cls != 0u8 {
+                        if cls != 1u8 { fast_clean = false }
+                        break
+                    }
+                    j += 1
                 }
-                if c == '"' || c == '(' || c == '\\' || is_ascii_ws(c) || (j == a_start && c == '@') {
-                    fast_clean = false
-                    break
-                }
-                j += 1
             }
             if fast_clean {
                 if j > a_start {
@@ -785,19 +982,29 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
                     addr_buf = from_utf8_lossy(raw[tok_start..tok_end])
                     has_tok = false
                     tok_has_at = false
+                    i += 1
+                    while i < lim && is_ascii_ws(raw[i]) { i += 1 }
                 } else {
-                    tok_end = i + 1
+                    i += 1
+                    while i < lim && is_ascii_ws(raw[i]) { i += 1 }
+                    tok_end = i
                 }
+            } else {
+                i += 1
+                while i < lim && is_ascii_ws(raw[i]) { i += 1 }
             }
-            i += 1
         } else {
             if !has_tok {
                 tok_start = i
                 has_tok = true
             }
-            if b == '@' { tok_has_at = true }
-            tok_end = i + 1
-            i += 1
+            while i < lim {
+                let cls = ADDR_BYTE_LUT[raw[i].to_u64()]
+                if cls >= 2u8 { break }
+                if cls == 1u8 { tok_has_at = true }
+                i += 1
+            }
+            tok_end = i
         }
     }
 
@@ -844,7 +1051,57 @@ priv struct RawParam {
     order: u64
 }
 
+// Lookup tables for Content-Type / Content-Disposition token & parameter-name scanning:
+// CT_TOKEN_STOP_LUT: 1 for ws, '/', ';', '=', '(', ')', '"'
+priv const CT_TOKEN_STOP_LUT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+// CT_KEY_STOP_LUT: 1 for ws, '=', ';', '('; 2 for '*'
+priv const CT_KEY_STOP_LUT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@inline
+@overflow(wrap)
 priv fn skip_ct_cfws(raw: [u8], pos: u64, lim: u64) -> u64 {
+    if pos >= lim { return pos }
+    let b0 = raw[pos]
+    if b0 > ' ' && b0 != '(' { return pos }
+    if b0 == ' ' {
+        let p1 = pos + 1
+        if p1 >= lim || (raw[p1] > ' ' && raw[p1] != '(') { return p1 }
+    }
     let i = pos
     while i < lim {
         let b = raw[i]
@@ -967,41 +1224,55 @@ priv fn sort_raw_params_by_section(mut list: Vec<RawParam>) {
 }
 
 /// Fast lowercase interning for frequent MIME type/subtype/parameter names (zero heap alloc).
+@overflow(wrap)
 priv fn intern_ct_lower(raw: [u8]) -> str {
     let n = raw.len()
-    if n == 3 {
-        if bytes_eq_ci_lower(raw, "pdf") { return "pdf" }
-    } else if n == 4 {
-        if bytes_eq_ci_lower(raw, "text") { return "text" }
-        if bytes_eq_ci_lower(raw, "html") { return "html" }
-        if bytes_eq_ci_lower(raw, "name") { return "name" }
+    if n == 0 { return "" }
+    let c0 = raw[0] | 0x20u8
+    if n == 4 {
+        if c0 == 't' && (bytes_eq_literal(raw, "text") || bytes_eq_ci_lower(raw, "text")) { return "text" }
+        if c0 == 'h' && (bytes_eq_literal(raw, "html") || bytes_eq_ci_lower(raw, "html")) { return "html" }
+        if c0 == 'n' && (bytes_eq_literal(raw, "name") || bytes_eq_ci_lower(raw, "name")) { return "name" }
     } else if n == 5 {
-        if bytes_eq_ci_lower(raw, "plain") { return "plain" }
-        if bytes_eq_ci_lower(raw, "mixed") { return "mixed" }
-        if bytes_eq_ci_lower(raw, "image") { return "image" }
-    } else if n == 6 {
-        if bytes_eq_ci_lower(raw, "inline") { return "inline" }
-        if bytes_eq_ci_lower(raw, "signed") { return "signed" }
-        if bytes_eq_ci_lower(raw, "digest") { return "digest" }
-        if bytes_eq_ci_lower(raw, "rfc822") { return "rfc822" }
+        if c0 == 'p' && (bytes_eq_literal(raw, "plain") || bytes_eq_ci_lower(raw, "plain")) { return "plain" }
+        if c0 == 'm' && (bytes_eq_literal(raw, "mixed") || bytes_eq_ci_lower(raw, "mixed")) { return "mixed" }
+        if c0 == 'i' && (bytes_eq_literal(raw, "image") || bytes_eq_ci_lower(raw, "image")) { return "image" }
     } else if n == 7 {
-        if bytes_eq_ci_lower(raw, "charset") { return "charset" }
-        if bytes_eq_ci_lower(raw, "related") { return "related" }
-        if bytes_eq_ci_lower(raw, "message") { return "message" }
+        if c0 == 'c' && (bytes_eq_literal(raw, "charset") || bytes_eq_ci_lower(raw, "charset")) { return "charset" }
+        if c0 == 'r' && (bytes_eq_literal(raw, "related") || bytes_eq_ci_lower(raw, "related")) { return "related" }
+        if c0 == 'm' && (bytes_eq_literal(raw, "message") || bytes_eq_ci_lower(raw, "message")) { return "message" }
     } else if n == 8 {
-        if bytes_eq_ci_lower(raw, "boundary") { return "boundary" }
-        if bytes_eq_ci_lower(raw, "filename") { return "filename" }
+        if c0 == 'b' && (bytes_eq_literal(raw, "boundary") || bytes_eq_ci_lower(raw, "boundary")) { return "boundary" }
+        if c0 == 'f' && (bytes_eq_literal(raw, "filename") || bytes_eq_ci_lower(raw, "filename")) { return "filename" }
     } else if n == 9 {
-        if bytes_eq_ci_lower(raw, "multipart") { return "multipart" }
+        if c0 == 'm' && (bytes_eq_literal(raw, "multipart") || bytes_eq_ci_lower(raw, "multipart")) { return "multipart" }
     } else if n == 10 {
-        if bytes_eq_ci_lower(raw, "attachment") { return "attachment" }
+        if c0 == 'a' && (bytes_eq_literal(raw, "attachment") || bytes_eq_ci_lower(raw, "attachment")) { return "attachment" }
     } else if n == 11 {
-        if bytes_eq_ci_lower(raw, "alternative") { return "alternative" }
-        if bytes_eq_ci_lower(raw, "application") { return "application" }
+        if c0 == 'a' {
+            if bytes_eq_literal(raw, "alternative") || bytes_eq_ci_lower(raw, "alternative") { return "alternative" }
+            if bytes_eq_literal(raw, "application") || bytes_eq_ci_lower(raw, "application") { return "application" }
+        }
     } else if n == 12 {
-        if bytes_eq_ci_lower(raw, "octet-stream") { return "octet-stream" }
+        if c0 == 'o' && (bytes_eq_literal(raw, "octet-stream") || bytes_eq_ci_lower(raw, "octet-stream")) { return "octet-stream" }
+    } else if n == 3 {
+        if c0 == 'p' && (bytes_eq_literal(raw, "pdf") || bytes_eq_ci_lower(raw, "pdf")) { return "pdf" }
+    } else if n == 6 {
+        if c0 == 'i' && (bytes_eq_literal(raw, "inline") || bytes_eq_ci_lower(raw, "inline")) { return "inline" }
+        if c0 == 's' && (bytes_eq_literal(raw, "signed") || bytes_eq_ci_lower(raw, "signed")) { return "signed" }
+        if c0 == 'd' && (bytes_eq_literal(raw, "digest") || bytes_eq_ci_lower(raw, "digest")) { return "digest" }
+        if c0 == 'r' && (bytes_eq_literal(raw, "rfc822") || bytes_eq_ci_lower(raw, "rfc822")) { return "rfc822" }
     }
     ascii_lower_from_bytes(raw)
+}
+
+@inline
+priv fn intern_param_val_lossy(raw: [u8]) -> str {
+    if raw.len() == 5 {
+        if bytes_eq_literal(raw, "utf-8") { return "utf-8" }
+        if bytes_eq_literal(raw, "UTF-8") { return "UTF-8" }
+    }
+    from_utf8_lossy(raw)
 }
 
 @cold
@@ -1074,6 +1345,7 @@ priv fn reassemble_rfc2231_params(raw_params: Vec<RawParam>) -> Vec<Param> {
     params
 }
 
+@overflow(wrap)
 priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
     let lim = raw.len()
     let i = skip_ct_cfws(raw, 0, lim)
@@ -1081,7 +1353,7 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
 
     // Main type
     let t_start = i
-    while i < lim && !is_ct_token_stop(raw[i]) {
+    while i < lim && CT_TOKEN_STOP_LUT[raw[i].to_u64()] == 0u8 {
         i += 1
     }
     if i == t_start { return .None }
@@ -1093,7 +1365,7 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
     if i < lim && raw[i] == '/' {
         i = skip_ct_cfws(raw, i + 1, lim)
         let st_start = i
-        while i < lim && !is_ct_token_stop(raw[i]) {
+        while i < lim && CT_TOKEN_STOP_LUT[raw[i].to_u64()] == 0u8 {
             i += 1
         }
         if i > st_start {
@@ -1102,7 +1374,7 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
     }
 
     // Fast path: collect plain Param directly until an RFC 2231 '*' key appears
-    let simple_params: Vec<Param> = []
+    let simple_params: Vec<Param> = Vec.with_capacity(1)
     let raw_params: Vec<RawParam> = []
     let use_rfc2231 = false
     let order: u64 = 0
@@ -1113,9 +1385,13 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
             i += 1
             continue
         }
-        // Attribute name
+        // Attribute name (track '*' in-pass via LUT to avoid a second scan)
         let k_start = i
-        while i < lim && !is_ascii_ws(raw[i]) && raw[i] != '=' && raw[i] != ';' && raw[i] != '(' {
+        let has_star = false
+        while i < lim {
+            let kcls = CT_KEY_STOP_LUT[raw[i].to_u64()]
+            if kcls == 1u8 { break }
+            if kcls == 2u8 { has_star = true }
             i += 1
         }
         let k_end = i
@@ -1130,7 +1406,6 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
             continue
         }
         let key_slice = raw[k_start..k_end]
-        let has_star = std.bytes.find_byte(key_slice, 0, key_slice.len(), '*') < key_slice.len()
         let key_lower = intern_ct_lower(key_slice)
 
         let base_name = ""
@@ -1147,34 +1422,32 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
             base_name = move key_lower
         }
 
-        // Parse parameter value (quoted or unquoted token)
+        // Parse parameter value (quoted or unquoted token), tracking "=?" in-pass via LUT
         let val_str = ""
         if raw[i] == '"' {
             i += 1
             let q_start = i
             let saw_special = false
-            let esc = false
+            let saw_ew = false
             let j = i
             while j < lim {
-                let c = raw[j]
-                if esc {
-                    esc = false
+                let qcls = QUOTED_SCAN_LUT[raw[j].to_u64()]
+                if qcls == 0u8 {
                     j += 1
-                } else if c == '\\' {
-                    esc = true
-                    saw_special = true
-                    j += 1
-                } else if c == '"' {
+                } else if qcls == 1u8 {
                     break
-                } else {
-                    if c == '\r' || c == '\n' { saw_special = true }
+                } else if qcls == 3u8 {
+                    if j + 1 < lim && raw[j + 1] == '?' { saw_ew = true }
                     j += 1
+                } else {
+                    saw_special = true
+                    if raw[j] == '\\' && j + 1 < lim { j += 2 } else { j += 1 }
                 }
             }
             if !saw_special {
                 let qv = raw[q_start..j]
-                val_str = if is_enc || !has_encoded_word_marker(qv, 0, qv.len()) {
-                    from_utf8_lossy(qv)
+                val_str = if is_enc || !saw_ew {
+                    intern_param_val_lossy(qv)
                 } else {
                     decode_rfc2047_bounded(qv)
                 }
@@ -1214,25 +1487,30 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
             // Unquoted value runs up to ';', '(', or end of line
             let v_start = i
             let v_end = i
+            let saw_ew = false
             while i < lim && raw[i] != ';' && raw[i] != '(' {
-                if raw[i] == '\r' || raw[i] == '\n' {
-                    if raw[i] == '\r' && i + 1 < lim && raw[i + 1] == '\n' && i + 2 < lim && is_blank(raw[i + 2]) {
+                let c = raw[i]
+                if c == '\r' || c == '\n' {
+                    if c == '\r' && i + 1 < lim && raw[i + 1] == '\n' && i + 2 < lim && is_blank(raw[i + 2]) {
                         i += 2
                         continue
-                    } else if raw[i] == '\n' && i + 1 < lim && is_blank(raw[i + 1]) {
+                    } else if c == '\n' && i + 1 < lim && is_blank(raw[i + 1]) {
                         i += 1
                         continue
                     }
                     break
                 }
-                if !is_blank(raw[i]) {
+                if c == '=' && i + 1 < lim && raw[i + 1] == '?' {
+                    saw_ew = true
+                }
+                if !is_blank(c) {
                     v_end = i + 1
                 }
                 i += 1
             }
             let slice = raw[v_start..v_end]
-            val_str = if is_enc || !has_encoded_word_marker(slice, 0, slice.len()) {
-                from_utf8_lossy(slice)
+            val_str = if is_enc || !saw_ew {
+                intern_param_val_lossy(slice)
             } else {
                 decode_rfc2047_bounded(slice)
             }
@@ -1305,6 +1583,7 @@ pub fn parse_content_type(raw: [u8]) -> Option<ContentType> {
 // IPv4 / IPv6 validators for Received header parsing
 // ---------------------------------------------------------------------------
 
+@overflow(wrap)
 priv fn is_valid_ipv4(bytes: [u8]) -> bool {
     let n = bytes.len()
     if n < 7 || n > 15 { return false }
@@ -1332,6 +1611,7 @@ priv fn is_valid_ipv4(bytes: [u8]) -> bool {
     parts == 4
 }
 
+@overflow(wrap)
 priv fn is_valid_ipv6(bytes: [u8]) -> bool {
     let n = bytes.len()
     if n < 2 || n > 45 { return false }
@@ -1407,17 +1687,18 @@ priv fn extract_ip_str(bytes: [u8]) -> Option<str> {
 // RFC 5321 Received trace header parser
 // ---------------------------------------------------------------------------
 
+@overflow(wrap)
 priv fn lookup_protocol_bytes(raw: [u8]) -> Option<Protocol> {
     let n = raw.len()
     if n < 3 || n > 12 { return .None }
     if n == 6 {
-        if bytes_eq_ci_lower(raw, "esmtps") { return .Some(.Esmtps) }
-        if bytes_eq_ci_lower(raw, "esmtpa") { return .Some(.Esmtpa) }
+        if bytes_eq_literal(raw, "ESMTPS") || bytes_eq_ci_lower(raw, "esmtps") { return .Some(.Esmtps) }
+        if bytes_eq_literal(raw, "ESMTPA") || bytes_eq_ci_lower(raw, "esmtpa") { return .Some(.Esmtpa) }
         if bytes_eq_ci_lower(raw, "socket") { return .Some(.Local) }
         return .None
     }
     if n == 5 {
-        if bytes_eq_ci_lower(raw, "esmtp") { return .Some(.Esmtp) }
+        if bytes_eq_literal(raw, "ESMTP") || bytes_eq_ci_lower(raw, "esmtp") { return .Some(.Esmtp) }
         if bytes_eq_ci_lower(raw, "bsmtp") || bytes_eq_ci_lower(raw, "smtpd") { return .Some(.Smtp) }
         if bytes_eq_ci_lower(raw, "asmtp") { return .Some(.Esmtpa) }
         if bytes_eq_ci_lower(raw, "lsmtp") { return .Some(.Lmtp) }
@@ -1478,11 +1759,20 @@ priv fn lookup_protocol_bytes(raw: [u8]) -> Option<Protocol> {
     .None
 }
 
+@overflow(wrap)
 priv fn lookup_tls_version(raw: [u8]) -> Option<TlsVersion> {
     let n = raw.len()
     if n < 4 || n > 12 { return .None }
     let c0 = ascii_lower_byte(raw[0])
     if c0 != 't' && c0 != 's' && c0 != 'd' { return .None }
+    // Fast exact checks for the most common modern TLS strings
+    if n == 6 && raw[0] == 'T' && raw[1] == 'L' && raw[2] == 'S' && raw[3] == '1' && raw[4] == '_' {
+        if raw[5] == '3' { return .Some(.TlsV1_3) }
+        if raw[5] == '2' { return .Some(.TlsV1_2) }
+    } else if n == 7 && raw[0] == 'T' && raw[1] == 'L' && raw[2] == 'S' && raw[3] == 'v' && raw[4] == '1' && raw[5] == '.' {
+        if raw[6] == '3' { return .Some(.TlsV1_3) }
+        if raw[6] == '2' { return .Some(.TlsV1_2) }
+    }
     // Strip dots/underscores/hyphens and lowercase into a stack buffer
     let buf: [u8; 12] = [0u8; 12]
     let len: u64 = 0
@@ -1523,6 +1813,7 @@ priv fn lookup_tls_version(raw: [u8]) -> Option<TlsVersion> {
     .None
 }
 
+@overflow(wrap)
 priv fn is_tls_cipher_token(bytes: [u8]) -> bool {
     if bytes.len() < 7 { return false }
     let b0 = bytes[0]
@@ -1548,6 +1839,7 @@ priv fn is_tls_cipher_token(bytes: [u8]) -> bool {
     has_digit && has_sep
 }
 
+@overflow(wrap)
 priv fn is_domain_like(bytes: [u8]) -> bool {
     let has_dot = false
     let has_alpha = false
@@ -1560,6 +1852,7 @@ priv fn is_domain_like(bytes: [u8]) -> bool {
     has_dot && has_alpha
 }
 
+@overflow(wrap)
 priv fn is_email_like(bytes: [u8]) -> bool {
     let ats: u64 = 0
     let has_alpha = false
@@ -1586,16 +1879,258 @@ priv struct RecToken {
     in_bracket: bool
 }
 
-priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
+// Lookup table for Received header tokenization:
+//   0 = word char
+//   1 = skip/delimiter (ws, ',', ';', '<', '>', '"')
+//   2 = '(', 3 = ')', 4 = '[', 5 = ']', 6 = '='
+priv const REC_CHAR_LUT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 0, 1, 0, 0, 0, 0, 0, 2, 3, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 6, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 5, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@inline
+priv fn is_received_kv_key(seg: [u8]) -> bool {
+    let slen = seg.len()
+    if slen == 7 {
+        bytes_eq_literal(seg, "version") || bytes_eq_ci_lower(seg, "version")
+    } else if slen == 6 {
+        bytes_eq_literal(seg, "cipher") || bytes_eq_ci_lower(seg, "cipher")
+    } else if slen == 4 {
+        bytes_eq_ci_lower(seg, "helo") || bytes_eq_ci_lower(seg, "ehlo") || bytes_eq_ci_lower(seg, "lhlo")
+    } else if slen == 2 {
+        bytes_eq_literal(seg, "id") || bytes_eq_ci_lower(seg, "id")
+    } else if slen == 5 {
+        bytes_eq_literal(seg, "ident") || bytes_eq_ci_lower(seg, "ident")
+    } else if slen == 3 {
+        bytes_eq_literal(seg, "for") || bytes_eq_ci_lower(seg, "for")
+    } else {
+        false
+    }
+}
+
+@overflow(wrap)
+priv fn eval_received_token(
+    raw: [u8],
+    tok_s: u64,
+    tok_e: u64,
+    tok_in_comment: bool,
+    tok_in_bracket: bool,
+    has_next: bool,
+    nxt_s: u64,
+    nxt_e: u64,
+    nxt_in_comment: bool,
+    mut rec: Received,
+    mut any_field: bool,
+    mut in_from_clause: bool,
+) -> u64 {
+    let slice = raw[tok_s..tok_e]
+    let slen = slice.len()
+    let c0 = ascii_lower_byte(slice[0])
+    if !tok_in_comment {
+        if slen == 4 {
+            if c0 == 'f' && rec.from is .None && (bytes_eq_literal(slice, "from") || bytes_eq_ci_lower(slice, "from")) {
+                in_from_clause = true
+                if has_next && !nxt_in_comment {
+                    rec.from = .Some(make_host(raw[nxt_s..nxt_e]))
+                    any_field = true
+                    return 2
+                }
+                return 1
+            }
+            if c0 == 'w' && (bytes_eq_literal(slice, "with") || bytes_eq_ci_lower(slice, "with")) {
+                in_from_clause = false
+                if has_next {
+                    if lookup_protocol_bytes(raw[nxt_s..nxt_e]) is .Some(proto) {
+                        rec.with = .Some(proto)
+                        any_field = true
+                        return 2
+                    }
+                }
+                return 1
+            }
+        } else if slen == 2 {
+            if c0 == 'b' && (bytes_eq_literal(slice, "by") || bytes_eq_ci_lower(slice, "by")) {
+                in_from_clause = false
+                if has_next && !nxt_in_comment {
+                    rec.by = .Some(make_host(raw[nxt_s..nxt_e]))
+                    any_field = true
+                    return 2
+                }
+                return 1
+            }
+            if c0 == 'i' && (bytes_eq_literal(slice, "id") || bytes_eq_ci_lower(slice, "id")) {
+                in_from_clause = false
+                if has_next && !nxt_in_comment {
+                    rec.id = .Some(from_utf8_lossy(raw[nxt_s..nxt_e]))
+                    any_field = true
+                    return 2
+                }
+                return 1
+            }
+        } else if slen == 3 {
+            if c0 == 'f' && (bytes_eq_literal(slice, "for") || bytes_eq_ci_lower(slice, "for")) {
+                in_from_clause = false
+                if has_next && !nxt_in_comment {
+                    let nslice = raw[nxt_s..nxt_e]
+                    if is_email_like(nslice) {
+                        rec.for_addr = .Some(from_utf8_lossy(nslice))
+                        any_field = true
+                        return 2
+                    }
+                }
+                return 1
+            }
+            if c0 == 'v' && (bytes_eq_literal(slice, "via") || bytes_eq_ci_lower(slice, "via")) {
+                in_from_clause = false
+                if has_next && !nxt_in_comment {
+                    rec.via = .Some(from_utf8_lossy(raw[nxt_s..nxt_e]))
+                    any_field = true
+                    return 2
+                }
+                return 1
+            }
+        }
+    } else {
+        if slen == 4 && in_from_clause
+            && ((c0 == 'h' && bytes_eq_ci_lower(slice, "helo"))
+                || (c0 == 'e' && bytes_eq_ci_lower(slice, "ehlo"))
+                || (c0 == 'l' && bytes_eq_ci_lower(slice, "lhlo")))
+        {
+            rec.helo_cmd = if c0 == 'e' {
+                .Some(.Ehlo)
+            } else if c0 == 'l' {
+                .Some(.Lhlo)
+            } else {
+                .Some(.Helo)
+            }
+            any_field = true
+            if has_next && nxt_in_comment {
+                rec.helo = .Some(make_host(raw[nxt_s..nxt_e]))
+                return 2
+            }
+            return 1
+        }
+        if slen == 5 && c0 == 'i' && bytes_eq_ci_lower(slice, "ident") {
+            if has_next && nxt_in_comment {
+                rec.ident = .Some(from_utf8_lossy(raw[nxt_s..nxt_e]))
+                any_field = true
+                return 2
+            }
+            return 1
+        }
+        if rec.tls_version is .None {
+            if lookup_tls_version(slice) is .Some(tv) {
+                rec.tls_version = .Some(tv)
+                any_field = true
+                return 1
+            }
+        }
+    }
+    if is_tls_cipher_token(slice) && (tok_in_comment || rec.tls_cipher is .None) {
+        rec.tls_cipher = .Some(from_utf8_lossy(slice))
+        any_field = true
+        return 1
+    }
+    if in_from_clause {
+        if extract_ip_str(slice) is .Some(ip) {
+            if tok_in_bracket || (tok_in_comment && rec.from_ip is .None) {
+                rec.from_ip = .Some(ip)
+                any_field = true
+            }
+        } else if tok_in_comment && is_domain_like(slice) && rec.from_iprev is .None {
+            rec.from_iprev = .Some(from_utf8_lossy(slice))
+            any_field = true
+        } else if tok_in_comment && is_email_like(slice) && rec.ident is .None {
+            rec.ident = .Some(from_utf8_lossy(slice))
+            any_field = true
+        }
+    }
+    1
+}
+
+@cold
+@overflow(wrap)
+priv fn parse_received_body_heap(raw: [u8], body_end: u64, mut rec: Received, mut any_field: bool) {
+    let tokens: Vec<RecToken> = Vec.with_capacity(64)
+    let depth: u64 = 0
+    let in_brk = false
+    let i: u64 = 0
+    while i < body_end {
+        let cls = REC_CHAR_LUT[raw[i].to_u64()]
+        if cls == 1u8 || cls == 6u8 {
+            i += 1
+        } else if cls == 2u8 {
+            depth += 1
+            i += 1
+        } else if cls == 3u8 {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else if cls == 4u8 {
+            in_brk = true
+            i += 1
+        } else if cls == 5u8 {
+            in_brk = false
+            i += 1
+        } else {
+            let start = i
+            while i < body_end {
+                let c = REC_CHAR_LUT[raw[i].to_u64()]
+                if c == 0u8 {
+                    i += 1
+                } else if c == 6u8 {
+                    if is_received_kv_key(raw[start..i]) { break }
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if i > start {
+                tokens.push(RecToken { start, end: i, in_comment: depth > 0, in_bracket: in_brk })
+            }
+        }
+    }
+    let in_from_clause = false
+    let t: u64 = 0
+    let tlen = tokens.len()
+    while t < tlen {
+        let tok = tokens[t]
+        let has_next = t + 1 < tlen
+        let ns: u64 = if has_next { tokens[t + 1].start } else { 0 }
+        let ne: u64 = if has_next { tokens[t + 1].end } else { 0 }
+        let nc = if has_next { tokens[t + 1].in_comment } else { false }
+        let step = eval_received_token(
+            raw, tok.start, tok.end, tok.in_comment, tok.in_bracket,
+            has_next, ns, ne, nc, mut rec, mut any_field, mut in_from_clause,
+        )
+        t += step
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn parse_received_quoted(raw: [u8]) -> Option<Received> {
     let lim = raw.len()
     let rec = Received {}
     let any_field = false
-
-    // Locate the first `;` outside comments/quotes for the trailing date
     let semi_pos: Option<u64> = .None
     let c_depth: u64 = 0
     let in_q = false
-    for idx in 0..lim {
+    let idx: u64 = 0
+    while idx < lim {
         let ch = raw[idx]
         if ch == '"' {
             in_q = !in_q
@@ -1609,6 +2144,7 @@ priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
                 break
             }
         }
+        idx += 1
     }
     let body_end = if semi_pos is .Some(sp) {
         if parse_date_bytes_bounded(raw[sp + 1..lim]) is .Some(dt) {
@@ -1619,182 +2155,140 @@ priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
     } else {
         lim
     }
+    parse_received_body_heap(raw, body_end, mut rec, mut any_field)
+    if any_field { .Some(rec) } else { .None }
+}
 
-    // Tokenize the portion before `;`
-    let tokens: Vec<RecToken> = Vec.with_capacity(24)
-    let depth: u64 = 0
-    let in_brk = false
-    let i: u64 = 0
-    while i < body_end {
+/// Scans the next token in a quote-free `Received` header in a single pass.
+/// Returns `(kind, start, end, in_comment, in_bracket)`:
+///   `kind == 0` -> EOF
+///   `kind == 1` -> `;` at depth 0 (`start` = index of `;`, caller parses trailing date)
+///   `kind == 2` -> token slice `raw[start..end]`
+@inline
+@overflow(wrap)
+priv fn read_rec_tok(
+    raw: [u8],
+    lim: u64,
+    mut i: u64,
+    mut depth: u64,
+    mut in_brk: bool,
+) -> (u8, u64, u64, bool, bool) {
+    while i < lim {
         let b = raw[i]
-        if is_ascii_ws(b) || b == ',' || b == ';' {
+        let cls = REC_CHAR_LUT[b.to_u64()]
+        if cls == 1u8 || cls == 6u8 {
+            if b == ';' && depth == 0 {
+                let sp = i
+                i = lim
+                return (1u8, sp, sp, false, false)
+            }
             i += 1
-        } else if b == '(' {
+        } else if cls == 2u8 {
             depth += 1
             i += 1
-        } else if b == ')' {
+        } else if cls == 3u8 {
             if depth > 0 { depth -= 1 }
             i += 1
-        } else if b == '[' {
+        } else if cls == 4u8 {
             in_brk = true
             i += 1
-        } else if b == ']' {
+        } else if cls == 5u8 {
             in_brk = false
-            i += 1
-        } else if b == '<' || b == '>' || b == '=' || b == '"' {
             i += 1
         } else {
             let start = i
-            while i < body_end {
-                let c = raw[i]
-                if is_ascii_ws(c) || c == '(' || c == ')' || c == '[' || c == ']' || c == '<' || c == '>' || c == ',' || c == ';' || c == '"' {
+            i += 1
+            while i < lim {
+                let c = REC_CHAR_LUT[raw[i].to_u64()]
+                if c == 0u8 {
+                    i += 1
+                } else if c == 6u8 {
+                    if is_received_kv_key(raw[start..i]) { break }
+                    i += 1
+                } else {
                     break
                 }
-                if c == '=' {
-                    let seg = raw[start..i]
-                    let slen = seg.len()
-                    if (slen == 4 && (bytes_eq_ci_lower(seg, "helo") || bytes_eq_ci_lower(seg, "ehlo") || bytes_eq_ci_lower(seg, "lhlo")))
-                        || (slen == 7 && bytes_eq_ci_lower(seg, "version"))
-                        || (slen == 6 && bytes_eq_ci_lower(seg, "cipher"))
-                        || (slen == 2 && bytes_eq_ci_lower(seg, "id"))
-                        || (slen == 5 && bytes_eq_ci_lower(seg, "ident"))
-                        || (slen == 3 && bytes_eq_ci_lower(seg, "for"))
-                    {
-                        break
-                    }
-                }
-                i += 1
             }
-            if i > start {
-                tokens.push(RecToken { start, end: i, in_comment: depth > 0, in_bracket: in_brk })
-            }
+            return (2u8, start, i, depth > 0, in_brk)
         }
     }
+    (0u8, lim, lim, false, false)
+}
 
-    // State machine over tokens without per-token string allocations
+/// Single-pass zero-allocation streaming `Received` parser (no `;` pre-scan, no token buffer).
+@overflow(wrap)
+priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
+    let lim = raw.len()
+    if std.bytes.find_byte(raw, 0, lim, '"') < lim {
+        return parse_received_quoted(raw)
+    }
+    let rec = Received {}
+    let any_field = false
     let in_from_clause = false
-    let t: u64 = 0
-    let tlen = tokens.len()
-    while t < tlen {
-        let tok = tokens[t]
-        let slice = raw[tok.start..tok.end]
-        let slen = slice.len()
-        if !tok.in_comment && slen == 4 && bytes_eq_ci_lower(slice, "from") && rec.from is .None {
-            in_from_clause = true
-            if t + 1 < tlen && !tokens[t + 1].in_comment {
-                let nxt = tokens[t + 1]
-                rec.from = .Some(make_host(raw[nxt.start..nxt.end]))
-                any_field = true
-                t += 2
-                continue
-            }
-        } else if !tok.in_comment && slen == 2 && bytes_eq_ci_lower(slice, "by") {
-            in_from_clause = false
-            if t + 1 < tlen && !tokens[t + 1].in_comment {
-                let nxt = tokens[t + 1]
-                rec.by = .Some(make_host(raw[nxt.start..nxt.end]))
-                any_field = true
-                t += 2
-                continue
-            }
-        } else if !tok.in_comment && slen == 4 && bytes_eq_ci_lower(slice, "with") {
-            in_from_clause = false
-            if t + 1 < tlen {
-                let nxt = tokens[t + 1]
-                if lookup_protocol_bytes(raw[nxt.start..nxt.end]) is .Some(proto) {
-                    rec.with = .Some(proto)
-                    any_field = true
-                    t += 2
-                    continue
-                }
-            }
-        } else if !tok.in_comment && slen == 2 && bytes_eq_ci_lower(slice, "id") {
-            in_from_clause = false
-            if t + 1 < tlen && !tokens[t + 1].in_comment {
-                let nxt = tokens[t + 1]
-                rec.id = .Some(from_utf8_lossy(raw[nxt.start..nxt.end]))
-                any_field = true
-                t += 2
-                continue
-            }
-        } else if !tok.in_comment && slen == 3 && bytes_eq_ci_lower(slice, "via") {
-            in_from_clause = false
-            if t + 1 < tlen && !tokens[t + 1].in_comment {
-                let nxt = tokens[t + 1]
-                rec.via = .Some(from_utf8_lossy(raw[nxt.start..nxt.end]))
-                any_field = true
-                t += 2
-                continue
-            }
-        } else if !tok.in_comment && slen == 3 && bytes_eq_ci_lower(slice, "for") {
-            in_from_clause = false
-            if t + 1 < tlen && !tokens[t + 1].in_comment {
-                let nxt = tokens[t + 1]
-                let nslice = raw[nxt.start..nxt.end]
-                if is_email_like(nslice) {
-                    rec.for_addr = .Some(from_utf8_lossy(nslice))
-                    any_field = true
-                    t += 2
-                    continue
-                }
-            }
-        } else if tok.in_comment && slen == 4 && in_from_clause
-            && (bytes_eq_ci_lower(slice, "helo") || bytes_eq_ci_lower(slice, "ehlo") || bytes_eq_ci_lower(slice, "lhlo"))
-        {
-            let c0 = ascii_lower_byte(slice[0])
-            rec.helo_cmd = if c0 == 'e' {
-                .Some(.Ehlo)
-            } else if c0 == 'l' {
-                .Some(.Lhlo)
-            } else {
-                .Some(.Helo)
-            }
+    let i: u64 = 0
+    let depth: u64 = 0
+    let in_brk = false
+
+    let (k0, s0, e0, c0, b0) = read_rec_tok(raw, lim, mut i, mut depth, mut in_brk)
+    if k0 == 1u8 {
+        if parse_date_bytes_bounded(raw[s0 + 1..lim]) is .Some(dt) {
+            rec.date = .Some(dt)
             any_field = true
-            if t + 1 < tlen && tokens[t + 1].in_comment {
-                let nxt = tokens[t + 1]
-                rec.helo = .Some(make_host(raw[nxt.start..nxt.end]))
-                t += 2
-                continue
-            }
-        } else if tok.in_comment && slen == 5 && bytes_eq_ci_lower(slice, "ident") {
-            if t + 1 < tlen && tokens[t + 1].in_comment {
-                let nxt = tokens[t + 1]
-                rec.ident = .Some(from_utf8_lossy(raw[nxt.start..nxt.end]))
-                any_field = true
-                t += 2
-                continue
-            }
-        } else {
-            if tok.in_comment && rec.tls_version is .None {
-                if lookup_tls_version(slice) is .Some(tv) {
-                    rec.tls_version = .Some(tv)
-                    any_field = true
-                    t += 1
-                    continue
-                }
-            }
-            if is_tls_cipher_token(slice) && (tok.in_comment || rec.tls_cipher is .None) {
-                rec.tls_cipher = .Some(from_utf8_lossy(slice))
-                any_field = true
-                t += 1
-                continue
-            }
-            if in_from_clause {
-                if extract_ip_str(slice) is .Some(ip) {
-                    if tok.in_bracket || (tok.in_comment && rec.from_ip is .None) {
-                        rec.from_ip = .Some(ip)
-                        any_field = true
-                    }
-                } else if tok.in_comment && is_domain_like(slice) && rec.from_iprev is .None {
-                    rec.from_iprev = .Some(from_utf8_lossy(slice))
-                    any_field = true
-                } else if tok.in_comment && is_email_like(slice) && rec.ident is .None {
-                    rec.ident = .Some(from_utf8_lossy(slice))
-                    any_field = true
-                }
-            }
         }
-        t += 1
+        return if any_field { .Some(rec) } else { .None }
+    }
+    if k0 == 0u8 { return .None }
+
+    let cur_s = s0
+    let cur_e = e0
+    let cur_c = c0
+    let cur_b = b0
+    let has_cur = true
+
+    while has_cur {
+        let (nk, ns, ne, nc, nb) = read_rec_tok(raw, lim, mut i, mut depth, mut in_brk)
+        if nk == 1u8 {
+            // Reached `;` at depth 0: evaluate current token with no successor, then parse date
+            let _ = eval_received_token(
+                raw, cur_s, cur_e, cur_c, cur_b,
+                false, 0, 0, false, mut rec, mut any_field, mut in_from_clause,
+            )
+            if parse_date_bytes_bounded(raw[ns + 1..lim]) is .Some(dt) {
+                rec.date = .Some(dt)
+                any_field = true
+            }
+            break
+        }
+        let has_next = nk == 2u8
+        let step = eval_received_token(
+            raw, cur_s, cur_e, cur_c, cur_b,
+            has_next, ns, ne, nc, mut rec, mut any_field, mut in_from_clause,
+        )
+        if step == 2 {
+            // Consumed both `cur` and `next`: read fresh `cur`
+            let (fk, fs, fe, fc, fb) = read_rec_tok(raw, lim, mut i, mut depth, mut in_brk)
+            if fk == 1u8 {
+                if parse_date_bytes_bounded(raw[fs + 1..lim]) is .Some(dt) {
+                    rec.date = .Some(dt)
+                    any_field = true
+                }
+                break
+            } else if fk == 2u8 {
+                cur_s = fs
+                cur_e = fe
+                cur_c = fc
+                cur_b = fb
+            } else {
+                has_cur = false
+            }
+        } else if has_next {
+            cur_s = ns
+            cur_e = ne
+            cur_c = nc
+            cur_b = nb
+        } else {
+            has_cur = false
+        }
     }
 
     if any_field { .Some(rec) } else { .None }
@@ -1893,6 +2387,7 @@ priv fn read_auth_prop_value(bytes: [u8], pos: u64, lim: u64) -> (str, u64) {
     (from_utf8_lossy(bytes[start..i]), i)
 }
 
+@overflow(wrap)
 priv fn parse_authentication_results_bounded(raw: [u8]) -> Option<AuthResults> {
     let lim = raw.len()
     let (p0, _) = skip_auth_ws_comment(raw, 0, lim)
@@ -2113,6 +2608,7 @@ priv fn is_reply_or_fwd_prefix_bytes(word: [u8]) -> bool {
 
 /// Strips reply/forward prefixes (`Re:`, `Res:`, `Fwd:`, `Enc:`, `Re[2]:`), bracketed list tags
 /// (`[list]`), and trailing `(fwd)` markers to derive the canonical thread subject.
+@overflow(wrap)
 pub fn thread_name(subject: str) -> str {
     let b: [u8] = subject
     let n = b.len()

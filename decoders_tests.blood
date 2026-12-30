@@ -350,3 +350,30 @@ test "charset fast paths pure ascii and non ascii single byte" {
     assert w_bad
     assert w_txt == "a\u{FFFD}b"
 }
+
+test "v0.2.1 base64 multiline loops qp runs and rfc2047 single word fast paths" {
+    // Multi-line 76-col CRLF, 76-col LF, and 64-col CRLF Base64 with short padded final line
+    let l76 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0"
+    let b76_crlf = "${l76}\r\n${l76}\r\nNTY3OA==\r\n"
+    let (d1, bad1) = decode_base64_checked(as_bytes(b76_crlf))
+    assert !bad1 && d1.len() == 57 * 2 + 4
+    let b76_lf = "${l76}\n${l76}\nNTY3OA==\n"
+    let (d2, bad2) = decode_base64_checked(as_bytes(b76_lf))
+    assert !bad2 && d2 == d1
+    let l64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2"
+    let b64_crlf = "${l64}\r\n${l64}\r\nWVo=\r\n"
+    let (d3, bad3) = decode_base64_checked(as_bytes(b64_crlf))
+    assert !bad3 && d3.len() == 48 * 2 + 2
+
+    // Consecutive QP multi-byte UTF-8 runs + CRLF/LF/blank soft breaks + malformed '='
+    let qp_in = "A=C3=A7=C3=A3o=E2=80=94=\r\nB=\nC=  \r\nD=3D1"
+    let (qd, qbad) = decode_quoted_printable_checked(as_bytes(qp_in))
+    assert !qbad
+    assert vec_str(qd) == "Ação—BCD=1"
+
+    // RFC 2047 single-word 'B' and 'Q', multi-word adjacent 'B', and malformed fallback
+    assert decode_rfc2047_str(" =?UTF-8?B?Sm/Do28gUGVkcm8gQ29zdGE=?= ") == "João Pedro Costa"
+    assert decode_rfc2047_str(" =?utf-8?Q?Confirma=C3=A7=C3=A3o_OK?= ") == "Confirmação OK"
+    assert decode_rfc2047_str("=?UTF-8?B?W0xvdGUgIzA1MF0g?=\r\n =?UTF-8?B?UmVsYXTDs3Jpbw==?=") == "[Lote #050] Relatório"
+    assert decode_rfc2047_str("=?UTF-8?Q?bad=ZZ?= ok") == "=?UTF-8?Q?bad=ZZ?= ok"
+}
