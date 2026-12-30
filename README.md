@@ -1,5 +1,7 @@
 # mail_parser (Blood)
 
+[![BloodPkg](https://bloodpkg.org/badge/blood-libs/mail-parser.svg)](https://bloodpkg.org/pkg/blood-libs/mail-parser/)
+
 <!-- blood-libs:install:start -->
 > **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/mail-parser@v0.1.0 --name mail_parser` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
