@@ -1,0 +1,1857 @@
+/// RFC 5322, MIME, RFC 2231/5987, RFC 5321 Received, RFC 8601 Authentication-Results,
+/// and thread-name header parsers.
+namespace mail_parser
+
+priv const MAX_CONTENT_PARAMS: u64 = 1000
+
+// ---------------------------------------------------------------------------
+// HeaderName lookup and canonicalization
+// ---------------------------------------------------------------------------
+
+/// Parses a raw header field name (ASCII case-insensitive) into a [[HeaderName]].
+pub fn HeaderName.from_bytes(raw: [u8]) -> HeaderName {
+    let (s, e) = trim_blank_range(raw, 0, raw.len())
+    let low = ascii_lower_from_bytes(raw[s..e])
+    match low {
+        "from" => .From,
+        "to" => .To,
+        "cc" => .Cc,
+        "bcc" => .Bcc,
+        "reply-to" => .ReplyTo,
+        "sender" => .Sender,
+        "subject" => .Subject,
+        "date" => .Date,
+        "message-id" => .MessageId,
+        "in-reply-to" => .InReplyTo,
+        "references" => .References,
+        "return-path" => .ReturnPath,
+        "received" => .Received,
+        "authentication-results" => .AuthenticationResults,
+        "content-type" => .ContentType,
+        "content-disposition" => .ContentDisposition,
+        "content-transfer-encoding" => .ContentTransferEncoding,
+        "content-id" => .ContentId,
+        "content-description" => .ContentDescription,
+        "content-location" => .ContentLocation,
+        "content-language" => .ContentLanguage,
+        "mime-version" => .MimeVersion,
+        "comments" => .Comments,
+        "keywords" => .Keywords,
+        "resent-date" => .ResentDate,
+        "resent-from" => .ResentFrom,
+        "resent-sender" => .ResentSender,
+        "resent-to" => .ResentTo,
+        "resent-cc" => .ResentCc,
+        "resent-bcc" => .ResentBcc,
+        "resent-message-id" => .ResentMessageId,
+        "list-archive" => .ListArchive,
+        "list-help" => .ListHelp,
+        "list-id" => .ListId,
+        "list-owner" => .ListOwner,
+        "list-post" => .ListPost,
+        "list-subscribe" => .ListSubscribe,
+        "list-unsubscribe" => .ListUnsubscribe,
+        "delivered-to" => .DeliveredTo,
+        "dkim-signature" => .DkimSignature,
+        "arc-authentication-results" => .ArcAuthenticationResults,
+        "arc-message-signature" => .ArcMessageSignature,
+        "arc-seal" => .ArcSeal,
+        "received-spf" => .ReceivedSpf,
+        "auto-submitted" => .AutoSubmitted,
+        "precedence" => .Precedence,
+        "user-agent" => .UserAgent,
+        "x-mailer" => .XMailer,
+        "x-priority" => .XPriority,
+        _ => .Other(from_utf8_lossy(raw[s..e])),
+    }
+}
+
+pub fn HeaderName.from_str(name: str) -> HeaderName {
+    let b: [u8] = name
+    HeaderName.from_bytes(b)
+}
+
+/// Canonical display name for a [[HeaderName]].
+pub fn HeaderName.to_str(name: HeaderName) -> str {
+    match name {
+        .From => "From",
+        .To => "To",
+        .Cc => "Cc",
+        .Bcc => "Bcc",
+        .ReplyTo => "Reply-To",
+        .Sender => "Sender",
+        .Subject => "Subject",
+        .Date => "Date",
+        .MessageId => "Message-ID",
+        .InReplyTo => "In-Reply-To",
+        .References => "References",
+        .ReturnPath => "Return-Path",
+        .Received => "Received",
+        .AuthenticationResults => "Authentication-Results",
+        .ContentType => "Content-Type",
+        .ContentDisposition => "Content-Disposition",
+        .ContentTransferEncoding => "Content-Transfer-Encoding",
+        .ContentId => "Content-ID",
+        .ContentDescription => "Content-Description",
+        .ContentLocation => "Content-Location",
+        .ContentLanguage => "Content-Language",
+        .MimeVersion => "MIME-Version",
+        .Comments => "Comments",
+        .Keywords => "Keywords",
+        .ResentDate => "Resent-Date",
+        .ResentFrom => "Resent-From",
+        .ResentSender => "Resent-Sender",
+        .ResentTo => "Resent-To",
+        .ResentCc => "Resent-Cc",
+        .ResentBcc => "Resent-Bcc",
+        .ResentMessageId => "Resent-Message-ID",
+        .ListArchive => "List-Archive",
+        .ListHelp => "List-Help",
+        .ListId => "List-ID",
+        .ListOwner => "List-Owner",
+        .ListPost => "List-Post",
+        .ListSubscribe => "List-Subscribe",
+        .ListUnsubscribe => "List-Unsubscribe",
+        .DeliveredTo => "Delivered-To",
+        .DkimSignature => "DKIM-Signature",
+        .ArcAuthenticationResults => "ARC-Authentication-Results",
+        .ArcMessageSignature => "ARC-Message-Signature",
+        .ArcSeal => "ARC-Seal",
+        .ReceivedSpf => "Received-SPF",
+        .AutoSubmitted => "Auto-Submitted",
+        .Precedence => "Precedence",
+        .UserAgent => "User-Agent",
+        .XMailer => "X-Mailer",
+        .XPriority => "X-Priority",
+        .Other(s) => s.clone(),
+    }
+}
+
+pub fn HeaderName.is_other(name: HeaderName) -> bool {
+    name is .Other(_)
+}
+
+/// Default [[HeaderForm]] associated with each known header field name.
+pub fn default_header_form(name: HeaderName) -> HeaderForm {
+    match name {
+        .Subject | .Comments | .ContentDescription | .ContentLocation | .ContentTransferEncoding => .Text,
+        .From | .To | .Cc | .Bcc | .ReplyTo | .Sender
+            | .ResentFrom | .ResentSender | .ResentTo | .ResentCc | .ResentBcc
+            | .ListArchive | .ListHelp | .ListId | .ListOwner | .ListPost | .ListSubscribe | .ListUnsubscribe => .Addresses,
+        .Date | .ResentDate => .Date,
+        .MessageId | .InReplyTo | .References | .ReturnPath | .ContentId | .ResentMessageId => .MessageIds,
+        .Keywords | .ContentLanguage => .CommaList,
+        .ContentType | .ContentDisposition => .ContentType,
+        .Received => .Received,
+        .AuthenticationResults | .ArcAuthenticationResults => .AuthResults,
+        _ => .Raw,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone HeaderForm parsing
+// ---------------------------------------------------------------------------
+
+/// Parses a standalone header value according to `form`.
+pub fn HeaderForm.parse(form: HeaderForm, raw: [u8]) -> HeaderValue {
+    let lim = first_field_end(raw)
+    let slice = raw[0..lim]
+    match form {
+        .Ignore => .Empty,
+        .Raw => {
+            let (s, e) = trim_fws_range(slice, 0, slice.len())
+            if s >= e { .Empty } else { .Text(from_utf8_lossy(slice[s..e])) }
+        }
+        .Text => .Text(decode_rfc2047(slice)),
+        .Addresses => {
+            let list = parse_address_list(slice)
+            if list.is_empty() { .Empty } else { .Address(move list) }
+        }
+        .MessageIds => {
+            let ids = parse_message_ids(slice)
+            if ids.is_empty() { .Empty } else { .TextList(move ids) }
+        }
+        .CommaList => {
+            let items = parse_comma_list(slice)
+            if items.is_empty() { .Empty } else { .TextList(move items) }
+        }
+        .Date => {
+            if parse_date_bytes(slice) is .Some(dt) { .DateTime(dt) } else { .Empty }
+        }
+        .ContentType => {
+            if parse_content_type(slice) is .Some(ct) { .ContentType(move ct) } else { .Empty }
+        }
+        .Received => {
+            if parse_received(slice) is .Some(rec) { .Received(move rec) } else { .Empty }
+        }
+        .AuthResults => {
+            if parse_authentication_results(slice) is .Some(ar) { .AuthResults(move ar) } else { .Empty }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message-ID / In-Reply-To / References / Content-ID parser
+// ---------------------------------------------------------------------------
+
+priv fn is_id_ws(b: u8) -> bool {
+    is_ascii_ws(b) || b == '<'
+}
+
+priv fn is_bare_ws(b: u8) -> bool {
+    is_ascii_ws(b) || b == '>'
+}
+
+/// Parses angle-bracketed identifiers (`<id@host> <id2@host>`) with bare fallback.
+pub fn parse_message_ids(raw: [u8]) -> Vec<str> {
+    let lim = first_field_end(raw)
+    let out: Vec<str> = []
+    let open: Option<u64> = .None
+    for i in 0..lim {
+        let b = raw[i]
+        if b == '<' {
+            if open is .None {
+                open = .Some(i + 1)
+            }
+        } else if b == '>' {
+            if open is .Some(start) {
+                let s = start
+                let e = i
+                while s < e && is_id_ws(raw[s]) { s += 1 }
+                while e > s && is_id_ws(raw[e - 1]) { e -= 1 }
+                if s < e {
+                    out.push(from_utf8_lossy(raw[s..e]))
+                }
+                open = .None
+            }
+        }
+    }
+    if out.is_empty() {
+        // Fallback: collect bare identifier outside angle brackets
+        let s: u64 = 0
+        let e = lim
+        while s < e && (is_bare_ws(raw[s]) || raw[s] == '<') { s += 1 }
+        while e > s && (is_bare_ws(raw[e - 1]) || raw[e - 1] == '<') { e -= 1 }
+        if s < e {
+            // Stop at stray '<' if present
+            let cut = s
+            while cut < e && raw[cut] != '<' && raw[cut] != '>' { cut += 1 }
+            while cut > s && is_bare_ws(raw[cut - 1]) { cut -= 1 }
+            if s < cut {
+                out.push(from_utf8_lossy(raw[s..cut]))
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Comma-separated list parser (Keywords, Content-Language)
+// ---------------------------------------------------------------------------
+
+/// Parses a comma-separated list of phrases with RFC 2047 decoding and line unfolding.
+pub fn parse_comma_list(raw: [u8]) -> Vec<str> {
+    let lim = first_field_end(raw)
+    let out: Vec<str> = []
+    let seg_start: u64 = 0
+    for i in 0..=lim {
+        if i == lim || raw[i] == ',' {
+            let decoded = decode_rfc2047(raw[seg_start..i])
+            if !decoded.is_empty() {
+                out.push(move decoded)
+            }
+            seg_start = i + 1
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5322 Address & Group parser + RFC 5233 address utilities
+// ---------------------------------------------------------------------------
+
+/// Local part of an email address (everything before `@`).
+pub fn parse_address_local_part(address: str) -> Option<str> {
+    let b: [u8] = address
+    let at_pos: Option<u64> = .None
+    let in_q = false
+    let esc = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if esc {
+            esc = false
+        } else if in_q {
+            if c == '\\' { esc = true } else if c == '"' { in_q = false }
+        } else if c == '"' {
+            in_q = true
+        } else if c == '@' {
+            at_pos = .Some(i)
+        }
+    }
+    if at_pos is .Some(p) {
+        if p > 0 { .Some(from_utf8_lossy(b[0..p])) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// Domain part of an email address (everything after `@`).
+pub fn parse_address_domain(address: str) -> Option<str> {
+    let b: [u8] = address
+    let at_pos: Option<u64> = .None
+    let in_q = false
+    let esc = false
+    for i in 0..b.len() {
+        let c = b[i]
+        if esc {
+            esc = false
+        } else if in_q {
+            if c == '\\' { esc = true } else if c == '"' { in_q = false }
+        } else if c == '"' {
+            in_q = true
+        } else if c == '@' {
+            at_pos = .Some(i)
+        }
+    }
+    if at_pos is .Some(p) {
+        if p + 1 < b.len() { .Some(from_utf8_lossy(b[p + 1..b.len()])) } else { .None }
+    } else {
+        .None
+    }
+}
+
+/// User part of an email address (local part before `+` subaddress delimiter, RFC 5233).
+pub fn parse_address_user_part(address: str) -> Option<str> {
+    let local = parse_address_local_part(address)?
+    let b: [u8] = local
+    for i in 0..b.len() {
+        if b[i] == '+' {
+            return if i > 0 { .Some(from_utf8_lossy(b[0..i])) } else { .None }
+        }
+    }
+    .Some(local)
+}
+
+/// Detail part of an email address (subaddress after `+` in local part, RFC 5233).
+pub fn parse_address_detail_part(address: str) -> Option<str> {
+    let local = parse_address_local_part(address)?
+    let b: [u8] = local
+    for i in 0..b.len() {
+        if b[i] == '+' {
+            return if i + 1 < b.len() { .Some(from_utf8_lossy(b[i + 1..b.len()])) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn push_decoded_segment(mut dst: str, raw: [u8], sep_if_nonempty: bool) {
+    let decoded = decode_rfc2047(raw)
+    if decoded.is_empty() { return }
+    if sep_if_nonempty && !dst.is_empty() && dst.byte(dst.len() - 1) != ' ' {
+        std.text.push_byte(mut dst, ' ')
+    }
+    dst.push(decoded)
+}
+
+priv fn trim_str_spaces(s: str) -> str {
+    let b: [u8] = s
+    let (start, end) = trim_fws_range(b, 0, b.len())
+    from_utf8_lossy(b[start..end])
+}
+
+/// Unescapes quoted-string contents (`\"`, `\\`), unfolds newlines, and decodes RFC 2047 words inside.
+priv fn decode_quoted_display(raw: [u8]) -> str {
+    let tmp = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == '\\' && i + 1 < n {
+            let next = raw[i + 1]
+            if next != '\r' && next != '\n' {
+                tmp.push_byte(next)
+            }
+            i += 2
+        } else if b == '\r' || b == '\n' {
+            i += 1
+        } else {
+            tmp.push_byte(b)
+            i += 1
+        }
+    }
+    decode_rfc2047(tmp.view_of())
+}
+
+/// Unescapes comment text (`\)`, `\\`), unfolds newlines, and decodes RFC 2047 words inside.
+priv fn decode_comment_text(raw: [u8]) -> str {
+    let tmp = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == '\\' && i + 1 < n {
+            let next = raw[i + 1]
+            if next == '\r' || next == '\n' {
+                i += 2
+                while i < n && is_blank(raw[i]) { i += 1 }
+            } else {
+                tmp.push_byte(next)
+                i += 2
+            }
+        } else if b == '\r' || b == '\n' {
+            if !tmp.is_empty() && tmp.byte(tmp.len() - 1) != ' ' {
+                tmp.push_byte(' ')
+            }
+            i += 1
+            if b == '\r' && i < n && raw[i] == '\n' { i += 1 }
+            while i < n && is_blank(raw[i]) { i += 1 }
+        } else {
+            tmp.push_byte(b)
+            i += 1
+        }
+    }
+    decode_rfc2047(tmp.view_of())
+}
+
+priv fn finalize_mailbox(name_buf: str, comment_buf: str, addr_buf: str) -> Option<Mailbox> {
+    let name = trim_str_spaces(name_buf)
+    let comment = trim_str_spaces(comment_buf)
+    let addr = trim_str_spaces(addr_buf)
+    let final_name: Option<str> = if !name.is_empty() && !comment.is_empty() {
+        let combined = name.clone()
+        combined.push(" (")
+        combined.push(comment)
+        combined.push(")")
+        .Some(combined)
+    } else if !name.is_empty() {
+        .Some(name)
+    } else if !comment.is_empty() {
+        .Some(comment)
+    } else {
+        .None
+    }
+    let final_addr: Option<str> = if !addr.is_empty() { .Some(addr) } else { .None }
+    if final_name is .None && final_addr is .None {
+        return .None
+    }
+    .Some(Mailbox { name: final_name, address: final_addr })
+}
+
+priv fn is_bare_addr_token(bytes: [u8]) -> bool {
+    let has_at = false
+    for b in bytes {
+        if b == '@' { has_at = true }
+    }
+    has_at
+}
+
+/// Parses an RFC 5322 address list header (`From`, `To`, `Cc`, `Bcc`, `Reply-To`, `Sender`, etc.),
+/// supporting display names, quoted strings, nested comments, RFC 2047 encoded-words, and named groups.
+pub fn parse_address_list(raw: [u8]) -> AddressList {
+    let lim = first_field_end(raw)
+    let items: Vec<Address> = []
+
+    let in_group = false
+    let group_name: Option<str> = .None
+    let group_members: Vec<Mailbox> = []
+
+    let name_buf = ""
+    let comment_buf = ""
+    let addr_buf = ""
+    let tok_bytes = std.bytes.Bytes.new()
+    let has_angle_addr = false
+
+    let i: u64 = 0
+    while i < lim {
+        let b = raw[i]
+        if b == '"' {
+            // Check if this is a quoted local-part before '@' (e.g. "john.doe"@example.com)
+            let j = i + 1
+            let esc = false
+            while j < lim {
+                let c = raw[j]
+                if esc {
+                    esc = false
+                    j += 1
+                } else if c == '\\' {
+                    esc = true
+                    j += 1
+                } else if c == '"' {
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            if j + 1 < lim && raw[j] == '"' && raw[j + 1] == '@' {
+                // Quoted local-part of a bare email address
+                let k = j + 1
+                while k < lim && !is_ascii_ws(raw[k]) && raw[k] != ',' && raw[k] != ';' && raw[k] != '(' && raw[k] != '<' && raw[k] != '>' {
+                    k += 1
+                }
+                if !tok_bytes.is_empty() {
+                    push_decoded_segment(mut name_buf, tok_bytes.view_of(), true)
+                    tok_bytes.clear()
+                }
+                addr_buf.push(from_utf8_lossy(raw[i..k]))
+                i = k
+            } else {
+                // Quoted display name
+                if !tok_bytes.is_empty() {
+                    push_decoded_segment(mut name_buf, tok_bytes.view_of(), true)
+                    tok_bytes.clear()
+                }
+                let q_end = if j < lim { j } else { lim }
+                let q_dec = decode_quoted_display(raw[i + 1..q_end])
+                if !q_dec.is_empty() {
+                    if !name_buf.is_empty() {
+                        std.text.push_byte(mut name_buf, ' ')
+                    }
+                    name_buf.push(q_dec)
+                }
+                i = if j < lim { j + 1 } else { lim }
+            }
+        } else if b == '(' {
+            // Flush pending token before comment
+            if !tok_bytes.is_empty() {
+                if !has_angle_addr && is_bare_addr_token(tok_bytes.view_of()) && addr_buf.is_empty() {
+                    addr_buf.push(from_utf8_lossy(tok_bytes.view_of()))
+                } else {
+                    push_decoded_segment(mut name_buf, tok_bytes.view_of(), true)
+                }
+                tok_bytes.clear()
+            }
+            let c_start = i + 1
+            let depth: u64 = 1
+            i += 1
+            while i < lim && depth > 0 {
+                let c = raw[i]
+                if c == '\\' && i + 1 < lim {
+                    i += 2
+                } else if c == '(' {
+                    depth += 1
+                    i += 1
+                } else if c == ')' {
+                    depth -= 1
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+            let c_end = if depth == 0 && i > c_start { i - 1 } else { i }
+            let c_dec = decode_comment_text(raw[c_start..c_end])
+            if !c_dec.is_empty() {
+                if !comment_buf.is_empty() {
+                    std.text.push_byte(mut comment_buf, ' ')
+                }
+                comment_buf.push(c_dec)
+            }
+        } else if b == '<' {
+            // Flush display name accumulated before '<'
+            if !tok_bytes.is_empty() {
+                push_decoded_segment(mut name_buf, tok_bytes.view_of(), true)
+                tok_bytes.clear()
+            }
+            has_angle_addr = true
+            addr_buf = ""
+            i += 1
+            let in_q = false
+            let esc = false
+            let a_bytes = std.bytes.Bytes.new()
+            while i < lim {
+                let c = raw[i]
+                if esc {
+                    a_bytes.push_byte(c)
+                    esc = false
+                    i += 1
+                } else if in_q {
+                    a_bytes.push_byte(c)
+                    if c == '\\' {
+                        esc = true
+                    } else if c == '"' {
+                        in_q = false
+                    }
+                    i += 1
+                } else if c == '>' {
+                    i += 1
+                    break
+                } else if c == '"' {
+                    in_q = true
+                    a_bytes.push_byte(c)
+                    i += 1
+                } else if c == '(' {
+                    // Comment inside angle address: <pete(his account)@silly.test(his host)>
+                    let cs = i + 1
+                    let d: u64 = 1
+                    i += 1
+                    while i < lim && d > 0 {
+                        let cc = raw[i]
+                        if cc == '\\' && i + 1 < lim {
+                            i += 2
+                        } else if cc == '(' {
+                            d += 1
+                            i += 1
+                        } else if cc == ')' {
+                            d -= 1
+                            i += 1
+                        } else {
+                            i += 1
+                        }
+                    }
+                    let ce = if d == 0 && i > cs { i - 1 } else { i }
+                    let c_dec = decode_comment_text(raw[cs..ce])
+                    if !c_dec.is_empty() {
+                        if !comment_buf.is_empty() {
+                            std.text.push_byte(mut comment_buf, ' ')
+                        }
+                        comment_buf.push(c_dec)
+                    }
+                } else if is_ascii_ws(c) {
+                    i += 1
+                } else {
+                    a_bytes.push_byte(c)
+                    i += 1
+                }
+            }
+            if !a_bytes.is_empty() {
+                // RFC 5322 obs-route `@a,@b:user@host` -> strip leading route if present
+                let ab = a_bytes.view_of()
+                let route_start: u64 = 0
+                if ab[0] == '@' {
+                    for ri in 0..ab.len() {
+                        if ab[ri] == ':' {
+                            route_start = ri + 1
+                            break
+                        }
+                    }
+                }
+                addr_buf.push(from_utf8_lossy(ab[route_start..ab.len()]))
+            }
+        } else if b == ':' {
+            // Start of RFC 5322 group
+            if in_group {
+                let members = std.mem.take(mut group_members)
+                items.push(.Group(Group { name: group_name.clone(), mailboxes: move members }))
+            }
+            if !tok_bytes.is_empty() {
+                push_decoded_segment(mut name_buf, tok_bytes.view_of(), true)
+                tok_bytes.clear()
+            }
+            let g_mb = finalize_mailbox(name_buf, comment_buf, "")
+            group_name = if g_mb is .Some(m) { m.name } else { .None }
+            in_group = true
+            name_buf = ""
+            comment_buf = ""
+            addr_buf = ""
+            has_angle_addr = false
+            i += 1
+        } else if b == ',' || b == ';' {
+            if !tok_bytes.is_empty() {
+                if !has_angle_addr && is_bare_addr_token(tok_bytes.view_of()) && addr_buf.is_empty() {
+                    addr_buf.push(from_utf8_lossy(tok_bytes.view_of()))
+                } else {
+                    push_decoded_segment(mut name_buf, tok_bytes.view_of(), true)
+                }
+                tok_bytes.clear()
+            }
+            if finalize_mailbox(name_buf, comment_buf, addr_buf) is .Some(mb) {
+                if in_group {
+                    group_members.push(move mb)
+                } else {
+                    items.push(.Mailbox(move mb))
+                }
+            }
+            name_buf = ""
+            comment_buf = ""
+            addr_buf = ""
+            has_angle_addr = false
+            if b == ';' && in_group {
+                let members = std.mem.take(mut group_members)
+                items.push(.Group(Group { name: group_name.clone(), mailboxes: move members }))
+                group_name = .None
+                in_group = false
+            }
+            i += 1
+        } else if is_ascii_ws(b) {
+            // Preserve whitespace inside tok_bytes so adjacent RFC 2047 words stay decoded together,
+            // UNLESS tok_bytes is already a bare email token (containing '@')
+            if !tok_bytes.is_empty() && !has_angle_addr && is_bare_addr_token(tok_bytes.view_of()) && addr_buf.is_empty() {
+                addr_buf.push(from_utf8_lossy(tok_bytes.view_of()))
+                tok_bytes.clear()
+            } else if !tok_bytes.is_empty() {
+                tok_bytes.push_byte(b)
+            }
+            i += 1
+        } else {
+            tok_bytes.push_byte(b)
+            i += 1
+        }
+    }
+
+    if !tok_bytes.is_empty() {
+        if !has_angle_addr && is_bare_addr_token(tok_bytes.view_of()) && addr_buf.is_empty() {
+            addr_buf.push(from_utf8_lossy(tok_bytes.view_of()))
+        } else {
+            push_decoded_segment(mut name_buf, tok_bytes.view_of(), true)
+        }
+        tok_bytes.clear()
+    }
+    if finalize_mailbox(name_buf, comment_buf, addr_buf) is .Some(mb) {
+        if in_group {
+            group_members.push(move mb)
+        } else {
+            items.push(.Mailbox(move mb))
+        }
+    }
+    if in_group {
+        items.push(.Group(Group { name: group_name, mailboxes: group_members }))
+    }
+
+    AddressList { items }
+}
+
+// ---------------------------------------------------------------------------
+// Content-Type & Content-Disposition parser with RFC 2231 / RFC 5987 & RFC 2047
+// ---------------------------------------------------------------------------
+
+priv struct RawParam {
+    base_name: str
+    section: u64
+    is_continuation: bool
+    is_encoded: bool
+    charset: str
+    language: str
+    value: str
+    order: u64
+}
+
+priv fn skip_ct_cfws(raw: [u8], pos: u64, lim: u64) -> u64 {
+    let i = pos
+    while i < lim {
+        let b = raw[i]
+        if is_ascii_ws(b) {
+            i += 1
+        } else if b == '(' {
+            let depth: u64 = 1
+            i += 1
+            while i < lim && depth > 0 {
+                let c = raw[i]
+                if c == '\\' && i + 1 < lim {
+                    i += 2
+                } else if c == '(' {
+                    depth += 1
+                    i += 1
+                } else if c == ')' {
+                    depth -= 1
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn is_ct_token_stop(b: u8) -> bool {
+    is_ascii_ws(b) || b == '/' || b == ';' || b == '=' || b == '(' || b == ')' || b == '"'
+}
+
+priv fn parse_param_key_meta(key: str) -> (str, u64, bool, bool) {
+    // Splits RFC 2231 attribute names:
+    //   "filename"      -> ("filename", 0, false, false)
+    //   "filename*"     -> ("filename", 0, true,  true)
+    //   "filename*0"    -> ("filename", 0, true,  false)
+    //   "filename*0*"   -> ("filename", 0, true,  true)
+    //   "filename*12*"  -> ("filename", 12, true, true)
+    let b: [u8] = key
+    let n = b.len()
+    let star_pos: Option<u64> = .None
+    for i in 0..n {
+        if b[i] == '*' {
+            star_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(sp) = star_pos else {
+        return (key.clone(), 0, false, false)
+    }
+    if sp == 0 {
+        return (key.clone(), 0, false, false)
+    }
+    let base = from_utf8_lossy(b[0..sp])
+    if sp + 1 == n {
+        return (base, 0, true, true)
+    }
+    let is_enc = b[n - 1] == '*'
+    let num_end = if is_enc { n - 1 } else { n }
+    if sp + 1 >= num_end {
+        return (base, 0, true, is_enc)
+    }
+    if parse_u32_digits(b[sp + 1..num_end]) is .Some(sec) {
+        (base, sec.to_u64(), true, is_enc)
+    } else {
+        (key.clone(), 0, false, false)
+    }
+}
+
+priv fn split_ext_value(raw_val: str) -> (str, str, str) {
+    // Splits "charset'lang'value" -> (charset, lang, value)
+    let b: [u8] = raw_val
+    let n = b.len()
+    let q1: Option<u64> = .None
+    let q2: Option<u64> = .None
+    for i in 0..n {
+        if b[i] == '\'' {
+            if q1 is .None {
+                q1 = .Some(i)
+            } else if q2 is .None {
+                q2 = .Some(i)
+                break
+            }
+        }
+    }
+    if q1 is .Some(p1) && q2 is .Some(p2) {
+        let cs = from_utf8_lossy(b[0..p1])
+        let lang = from_utf8_lossy(b[p1 + 1..p2])
+        let rest = from_utf8_lossy(b[p2 + 1..n])
+        (cs, lang, rest)
+    } else {
+        ("", "", raw_val.clone())
+    }
+}
+
+priv fn sort_raw_params_by_section(mut list: Vec<RawParam>) {
+    // Insertion sort by (section, order) — small lists (typically 2-10 sections)
+    let n = list.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 {
+            let prev = list[j - 1]
+            let cur = list[j]
+            let should_swap = cur.section < prev.section
+                || (cur.section == prev.section && cur.order < prev.order)
+            if should_swap {
+                let tmp = prev.clone()
+                list[j - 1] = cur.clone()
+                list[j] = move tmp
+                j -= 1
+            } else {
+                break
+            }
+        }
+        i += 1
+    }
+}
+
+/// Parses `Content-Type` or `Content-Disposition` including RFC 2231/5987 continuations & charsets
+/// and RFC 2047 encoded-words inside parameter values.
+pub fn parse_content_type(raw: [u8]) -> Option<ContentType> {
+    let lim = first_field_end(raw)
+    let i = skip_ct_cfws(raw, 0, lim)
+    if i >= lim { return .None }
+
+    // Main type
+    let t_start = i
+    while i < lim && !is_ct_token_stop(raw[i]) {
+        i += 1
+    }
+    if i == t_start { return .None }
+    let ctype = ascii_lower_from_bytes(raw[t_start..i])
+
+    // Optional `/subtype`
+    i = skip_ct_cfws(raw, i, lim)
+    let subtype: Option<str> = .None
+    if i < lim && raw[i] == '/' {
+        i = skip_ct_cfws(raw, i + 1, lim)
+        let st_start = i
+        while i < lim && !is_ct_token_stop(raw[i]) {
+            i += 1
+        }
+        if i > st_start {
+            subtype = .Some(ascii_lower_from_bytes(raw[st_start..i]))
+        }
+    }
+
+    // Parameters after ';'
+    let raw_params: Vec<RawParam> = []
+    let order: u64 = 0
+    while i < lim && order < MAX_CONTENT_PARAMS {
+        i = skip_ct_cfws(raw, i, lim)
+        if i >= lim { break }
+        if raw[i] == ';' {
+            i += 1
+            continue
+        }
+        // Attribute name
+        let k_start = i
+        while i < lim && !is_ascii_ws(raw[i]) && raw[i] != '=' && raw[i] != ';' && raw[i] != '(' {
+            i += 1
+        }
+        let k_end = i
+        i = skip_ct_cfws(raw, i, lim)
+        if i >= lim || raw[i] != '=' {
+            // Skip stray token up to next ';'
+            while i < lim && raw[i] != ';' { i += 1 }
+            continue
+        }
+        i = skip_ct_cfws(raw, i + 1, lim)
+        if k_start == k_end || i >= lim {
+            while i < lim && raw[i] != ';' { i += 1 }
+            continue
+        }
+        let key_lower = ascii_lower_from_bytes(raw[k_start..k_end])
+        let (base_name, section, is_cont, is_enc) = parse_param_key_meta(key_lower)
+
+        // Parse parameter value (quoted or unquoted token)
+        let val_str = ""
+        if raw[i] == '"' {
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let esc = false
+            while i < lim {
+                let c = raw[i]
+                if esc {
+                    if c != '\r' && c != '\n' {
+                        buf.push_byte(c)
+                    }
+                    esc = false
+                    i += 1
+                } else if c == '\\' {
+                    esc = true
+                    i += 1
+                } else if c == '"' {
+                    i += 1
+                    break
+                } else if c == '\r' || c == '\n' {
+                    i += 1
+                } else {
+                    buf.push_byte(c)
+                    i += 1
+                }
+            }
+            if is_enc {
+                val_str = from_utf8_lossy(buf.view_of())
+            } else {
+                // Decode RFC 2047 if present inside quoted value, preserving spaces
+                let bv = buf.view_of()
+                let has_ew = for bi in 0..bv.len() {
+                    if bv[bi] == '=' && bi + 1 < bv.len() && bv[bi + 1] == '?' {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                val_str = if has_ew { decode_rfc2047(bv) } else { from_utf8_lossy(bv) }
+            }
+        } else {
+            // Unquoted value runs up to ';', '(', or end of line (preserving internal quotes like boundary=<"">)
+            let v_start = i
+            let v_end = i
+            while i < lim && raw[i] != ';' && raw[i] != '(' {
+                if raw[i] == '\r' || raw[i] == '\n' {
+                    // Check if folded continuation
+                    if raw[i] == '\r' && i + 1 < lim && raw[i + 1] == '\n' && i + 2 < lim && is_blank(raw[i + 2]) {
+                        i += 2
+                        continue
+                    } else if raw[i] == '\n' && i + 1 < lim && is_blank(raw[i + 1]) {
+                        i += 1
+                        continue
+                    }
+                    break
+                }
+                if !is_blank(raw[i]) {
+                    v_end = i + 1
+                }
+                i += 1
+            }
+            let slice = raw[v_start..v_end]
+            if is_enc {
+                val_str = from_utf8_lossy(slice)
+            } else {
+                let has_ew = for bi in 0..slice.len() {
+                    if slice[bi] == '=' && bi + 1 < slice.len() && slice[bi + 1] == '?' {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                val_str = if has_ew { decode_rfc2047(slice) } else { from_utf8_lossy(slice) }
+            }
+        }
+
+        let cs = ""
+        let lang = ""
+        let clean_val = val_str
+        if is_enc {
+            let (c0, l0, r0) = split_ext_value(clean_val)
+            if !c0.is_empty() || !l0.is_empty() || r0 != clean_val {
+                cs = c0
+                lang = l0
+                clean_val = r0
+            }
+        }
+        raw_params.push(RawParam {
+            base_name,
+            section,
+            is_continuation: is_cont,
+            is_encoded: is_enc,
+            charset: cs,
+            language: lang,
+            value: clean_val,
+            order,
+        })
+        order += 1
+    }
+
+    // Reassemble RFC 2231 continuations & encoded parameters in first-seen order
+    let params: Vec<Param> = []
+    let consumed = Vec.filled<bool>(raw_params.len(), false)
+    for idx in 0..raw_params.len() {
+        if consumed[idx] { continue }
+        let rp = raw_params[idx]
+        if !rp.is_continuation {
+            consumed[idx] = true
+            params.push(Param { name: rp.base_name.clone(), value: rp.value.clone() })
+        } else {
+            // Gather all continuation parts with the same base_name
+            let group: Vec<RawParam> = []
+            for j in idx..raw_params.len() {
+                if !consumed[j] && raw_params[j].is_continuation && raw_params[j].base_name == rp.base_name {
+                    consumed[j] = true
+                    group.push(raw_params[j].clone())
+                }
+            }
+            sort_raw_params_by_section(mut group)
+            // Determine inherited charset and language from earliest section that defines them
+            let active_cs = ""
+            let active_lang = ""
+            for part in group {
+                if active_cs.is_empty() && !part.charset.is_empty() {
+                    active_cs = part.charset.clone()
+                }
+                if active_lang.is_empty() && !part.language.is_empty() {
+                    active_lang = part.language.clone()
+                }
+            }
+            // Assemble value: buffer contiguous encoded sections' percent-decoded bytes before charset decode
+            let assembled = ""
+            let enc_bytes: Vec<u8> = []
+            let enc_cs = active_cs.clone()
+            for part in group {
+                if part.is_encoded {
+                    let part_cs = if !part.charset.is_empty() { part.charset.clone() } else { active_cs.clone() }
+                    if !enc_bytes.is_empty() && !str_eq_ignore_case(enc_cs, part_cs) {
+                        let cs_b: [u8] = enc_cs
+                        let _ = decode_charset_append(cs_b, enc_bytes.view_of(), mut assembled)
+                        enc_bytes.clear()
+                    }
+                    enc_cs = part_cs
+                    let pv_b: [u8] = part.value
+                    let (dec_b, _) = percent_decode_bytes(pv_b)
+                    for db in dec_b {
+                        enc_bytes.push(db)
+                    }
+                } else {
+                    if !enc_bytes.is_empty() {
+                        let cs_b: [u8] = enc_cs
+                        let _ = decode_charset_append(cs_b, enc_bytes.view_of(), mut assembled)
+                        enc_bytes.clear()
+                    }
+                    assembled.push(part.value)
+                }
+            }
+            if !enc_bytes.is_empty() {
+                let cs_b: [u8] = enc_cs
+                let _ = decode_charset_append(cs_b, enc_bytes.view_of(), mut assembled)
+            }
+            params.push(Param { name: rp.base_name.clone(), value: move assembled })
+            if !active_lang.is_empty() {
+                let lang_name = rp.base_name.clone()
+                lang_name.push("-language")
+                params.push(Param { name: move lang_name, value: move active_lang })
+            }
+        }
+    }
+
+    .Some(ContentType { ctype, subtype, params })
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 / IPv6 validators for Received header parsing
+// ---------------------------------------------------------------------------
+
+priv fn is_valid_ipv4(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 7 || n > 15 { return false }
+    let parts: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let val: u32 = 0u32
+        while i < n && bytes[i] != '.' {
+            let c = bytes[i]
+            if c < '0' || c > '9' { return false }
+            val = val * 10u32 + (c - '0').to_u32()
+            i += 1
+        }
+        let len = i - start
+        if len == 0 || len > 3 || val > 255u32 { return false }
+        if len > 1 && bytes[start] == '0' { return false }
+        parts += 1
+        if i < n {
+            if bytes[i] != '.' { return false }
+            i += 1
+            if i == n { return false }
+        }
+    }
+    parts == 4
+}
+
+priv fn is_valid_ipv6(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 2 || n > 45 { return false }
+    let colons: u64 = 0
+    let double_colons: u64 = 0
+    let groups: u64 = 0
+    let has_v4_tail = false
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == ':' {
+            colons += 1
+            if i + 1 < n && bytes[i + 1] == ':' {
+                double_colons += 1
+                if double_colons > 1 { return false }
+                i += 2
+                continue
+            }
+            if i == 0 || i + 1 == n { return false }
+            i += 1
+        } else {
+            let start = i
+            let saw_dot = false
+            while i < n && bytes[i] != ':' {
+                if bytes[i] == '.' { saw_dot = true }
+                i += 1
+            }
+            let seg = bytes[start..i]
+            if saw_dot {
+                if i != n || !is_valid_ipv4(seg) { return false }
+                has_v4_tail = true
+                groups += 2
+            } else {
+                if seg.is_empty() || seg.len() > 4 { return false }
+                for c in seg {
+                    if hex_val(c) is .None { return false }
+                }
+                groups += 1
+            }
+        }
+    }
+    if colons < 2 { return false }
+    if double_colons == 1 {
+        groups <= 7 && (groups > 0 || has_v4_tail)
+    } else {
+        groups == 8
+    }
+}
+
+priv fn extract_ip_str(bytes: [u8]) -> Option<str> {
+    // Strip optional "IPv6:" prefix (case-insensitive)
+    let slice = if bytes.len() > 5 && bytes_eq_ignore_case_str(bytes[0..5], "ipv6:") {
+        bytes[5..bytes.len()]
+    } else {
+        bytes
+    }
+    if is_valid_ipv4(slice) {
+        .Some(from_utf8_lossy(slice))
+    } else if is_valid_ipv6(slice) {
+        .Some(ascii_lower_from_bytes(slice))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5321 Received trace header parser
+// ---------------------------------------------------------------------------
+
+priv fn lookup_protocol(low: str) -> Option<Protocol> {
+    match low {
+        "smtp" | "bsmtp" | "smtpd" | "smtpsvc" | "localbsmtp" => .Some(.Smtp),
+        "esmtp" | "localesmtp" | "local-esmtp" => .Some(.Esmtp),
+        "esmtpa" | "asmtp" => .Some(.Esmtpa),
+        "esmtps" | "esmtptls" | "esmtp-tls" | "localesmtps" | "local-esmtps" => .Some(.Esmtps),
+        "esmtpsa" => .Some(.Esmtpsa),
+        "lmtp" | "lsmtp" => .Some(.Lmtp),
+        "lmtpa" => .Some(.Lmtpa),
+        "lmtps" => .Some(.Lmtps),
+        "lmtpsa" => .Some(.Lmtpsa),
+        "mms" => .Some(.Mms),
+        "utf8smtp" => .Some(.Utf8Smtp),
+        "utf8smtpa" => .Some(.Utf8Smtpa),
+        "utf8smtps" => .Some(.Utf8Smtps),
+        "utf8smtpsa" => .Some(.Utf8Smtpsa),
+        "utf8lmtp" => .Some(.Utf8Lmtp),
+        "utf8lmtpa" => .Some(.Utf8Lmtpa),
+        "utf8lmtps" => .Some(.Utf8Lmtps),
+        "utf8lmtpsa" => .Some(.Utf8Lmtpsa),
+        "http" | "httpu" | "httprest" => .Some(.Http),
+        "https" => .Some(.Https),
+        "imap" => .Some(.Imap),
+        "pop3" => .Some(.Pop3),
+        "local" | "socket" | "stdin" => .Some(.Local),
+        _ => .None,
+    }
+}
+
+priv fn lookup_tls_version(raw: [u8]) -> Option<TlsVersion> {
+    // Strip dots/underscores/hyphens and lowercase
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            buf.push_byte(b)
+        } else if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32u8)
+        }
+    }
+    let norm = buf.to_str() ?? ""
+    match norm {
+        "ssl2" | "sslv2" => .Some(.SslV2),
+        "ssl3" | "sslv3" => .Some(.SslV3),
+        "tls1" | "tlsv1" | "tls10" | "tlsv10" => .Some(.TlsV1_0),
+        "tls11" | "tlsv11" => .Some(.TlsV1_1),
+        "tls12" | "tlsv12" => .Some(.TlsV1_2),
+        "tls13" | "tlsv13" => .Some(.TlsV1_3),
+        "dtls10" | "dtlsv10" => .Some(.DtlsV1_0),
+        "dtls12" | "dtlsv12" => .Some(.DtlsV1_2),
+        "dtls13" | "dtlsv13" => .Some(.DtlsV1_3),
+        _ => .None,
+    }
+}
+
+priv fn is_tls_cipher_token(bytes: [u8]) -> bool {
+    if bytes.len() < 7 { return false }
+    let has_digit = false
+    let has_sep = false
+    for b in bytes {
+        if b >= 'a' && b <= 'z' { return false }
+        if b >= '0' && b <= '9' { has_digit = true }
+        else if b == '_' || b == '-' { has_sep = true }
+        else if b < 'A' || b > 'Z' { return false }
+    }
+    if !has_digit || !has_sep { return false }
+    let pfx = ascii_lower_from_bytes(bytes[0..3])
+    pfx == "rsa" || pfx == "ecd" || pfx == "dhe" || pfx == "psk"
+        || pfx == "srp" || pfx == "aes" || pfx == "des" || pfx == "tls"
+}
+
+priv fn is_domain_like(bytes: [u8]) -> bool {
+    let has_dot = false
+    let has_alpha = false
+    for b in bytes {
+        if b == '.' { has_dot = true }
+        else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { has_alpha = true }
+        else if (b >= '0' && b <= '9') || b == '-' { () }
+        else { return false }
+    }
+    has_dot && has_alpha
+}
+
+priv fn is_email_like(bytes: [u8]) -> bool {
+    let ats: u64 = 0
+    let has_alpha = false
+    for b in bytes {
+        if b == '@' { ats += 1 }
+        else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { has_alpha = true }
+    }
+    ats == 1 && has_alpha && bytes.len() >= 3
+}
+
+priv fn make_host(bytes: [u8]) -> Host {
+    if extract_ip_str(bytes) is .Some(ip) {
+        .IpAddr(ip)
+    } else {
+        .Name(from_utf8_lossy(bytes))
+    }
+}
+
+@derive(Copy)
+priv struct RecToken {
+    start: u64
+    end: u64
+    in_comment: bool
+    in_bracket: bool
+}
+
+/// Parses an RFC 5321 `Received` trace header into structured fields.
+pub fn parse_received(raw: [u8]) -> Option<Received> {
+    let lim = first_field_end(raw)
+    let rec = Received {}
+    let any_field = false
+
+    // Locate the first `;` outside comments/quotes for the trailing date
+    let semi_pos: Option<u64> = .None
+    let c_depth: u64 = 0
+    let in_q = false
+    for idx in 0..lim {
+        let ch = raw[idx]
+        if ch == '"' {
+            in_q = !in_q
+        } else if !in_q {
+            if ch == '(' {
+                c_depth += 1
+            } else if ch == ')' && c_depth > 0 {
+                c_depth -= 1
+            } else if ch == ';' && c_depth == 0 {
+                semi_pos = .Some(idx)
+                break
+            }
+        }
+    }
+    let body_end = if semi_pos is .Some(sp) {
+        if parse_date_bytes(raw[sp + 1..lim]) is .Some(dt) {
+            rec.date = .Some(dt)
+            any_field = true
+        }
+        sp
+    } else {
+        lim
+    }
+
+    // Tokenize the portion before `;`
+    let tokens: Vec<RecToken> = []
+    let depth: u64 = 0
+    let in_brk = false
+    let i: u64 = 0
+    while i < body_end {
+        let b = raw[i]
+        if is_ascii_ws(b) || b == ',' || b == ';' {
+            i += 1
+        } else if b == '(' {
+            depth += 1
+            i += 1
+        } else if b == ')' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else if b == '[' {
+            in_brk = true
+            i += 1
+        } else if b == ']' {
+            in_brk = false
+            i += 1
+        } else if b == '<' || b == '>' || b == '=' || b == '"' {
+            i += 1
+        } else {
+            let start = i
+            while i < body_end {
+                let c = raw[i]
+                if is_ascii_ws(c) || c == '(' || c == ')' || c == '[' || c == ']' || c == '<' || c == '>' || c == ',' || c == ';' || c == '"' {
+                    break
+                }
+                if c == '=' {
+                    // Stop before '=' unless we have an email/id containing '='
+                    let seg_low = ascii_lower_from_bytes(raw[start..i])
+                    if seg_low == "helo" || seg_low == "ehlo" || seg_low == "lhlo"
+                        || seg_low == "version" || seg_low == "cipher" || seg_low == "id"
+                        || seg_low == "ident" || seg_low == "for"
+                    {
+                        break
+                    }
+                }
+                i += 1
+            }
+            if i > start {
+                tokens.push(RecToken { start, end: i, in_comment: depth > 0, in_bracket: in_brk })
+            }
+        }
+    }
+
+    // State machine over tokens: clause state (0=other, 1=from) & expect
+    let in_from_clause = false
+    let t: u64 = 0
+    while t < tokens.len() {
+        let tok = tokens[t]
+        let slice = raw[tok.start..tok.end]
+        let low = ascii_lower_from_bytes(slice)
+        if !tok.in_comment && low == "from" && rec.from is .None {
+            in_from_clause = true
+            if t + 1 < tokens.len() && !tokens[t + 1].in_comment {
+                let nxt = tokens[t + 1]
+                rec.from = .Some(make_host(raw[nxt.start..nxt.end]))
+                any_field = true
+                t += 2
+                continue
+            }
+        } else if !tok.in_comment && low == "by" {
+            in_from_clause = false
+            if t + 1 < tokens.len() && !tokens[t + 1].in_comment {
+                let nxt = tokens[t + 1]
+                rec.by = .Some(make_host(raw[nxt.start..nxt.end]))
+                any_field = true
+                t += 2
+                continue
+            }
+        } else if !tok.in_comment && low == "with" {
+            in_from_clause = false
+            if t + 1 < tokens.len() {
+                let nxt_low = ascii_lower_from_bytes(raw[tokens[t + 1].start..tokens[t + 1].end])
+                if lookup_protocol(nxt_low) is .Some(proto) {
+                    rec.with = .Some(proto)
+                    any_field = true
+                    t += 2
+                    continue
+                }
+            }
+        } else if !tok.in_comment && low == "id" {
+            in_from_clause = false
+            if t + 1 < tokens.len() && !tokens[t + 1].in_comment {
+                let nxt = tokens[t + 1]
+                rec.id = .Some(from_utf8_lossy(raw[nxt.start..nxt.end]))
+                any_field = true
+                t += 2
+                continue
+            }
+        } else if !tok.in_comment && low == "via" {
+            in_from_clause = false
+            if t + 1 < tokens.len() && !tokens[t + 1].in_comment {
+                let nxt = tokens[t + 1]
+                rec.via = .Some(from_utf8_lossy(raw[nxt.start..nxt.end]))
+                any_field = true
+                t += 2
+                continue
+            }
+        } else if !tok.in_comment && low == "for" {
+            in_from_clause = false
+            if t + 1 < tokens.len() && !tokens[t + 1].in_comment {
+                let nxt = tokens[t + 1]
+                let nslice = raw[nxt.start..nxt.end]
+                if is_email_like(nslice) {
+                    rec.for_addr = .Some(from_utf8_lossy(nslice))
+                    any_field = true
+                    t += 2
+                    continue
+                }
+            }
+        } else if tok.in_comment && (low == "helo" || low == "ehlo" || low == "lhlo") && in_from_clause {
+            rec.helo_cmd = if low == "ehlo" {
+                .Some(.Ehlo)
+            } else if low == "lhlo" {
+                .Some(.Lhlo)
+            } else {
+                .Some(.Helo)
+            }
+            any_field = true
+            if t + 1 < tokens.len() && tokens[t + 1].in_comment {
+                let nxt = tokens[t + 1]
+                rec.helo = .Some(make_host(raw[nxt.start..nxt.end]))
+                t += 2
+                continue
+            }
+        } else if tok.in_comment && low == "ident" {
+            if t + 1 < tokens.len() && tokens[t + 1].in_comment {
+                let nxt = tokens[t + 1]
+                rec.ident = .Some(from_utf8_lossy(raw[nxt.start..nxt.end]))
+                any_field = true
+                t += 2
+                continue
+            }
+        } else {
+            if tok.in_comment && rec.tls_version is .None {
+                if lookup_tls_version(slice) is .Some(tv) {
+                    rec.tls_version = .Some(tv)
+                    any_field = true
+                    t += 1
+                    continue
+                }
+            }
+            if is_tls_cipher_token(slice) && (tok.in_comment || rec.tls_cipher is .None) {
+                rec.tls_cipher = .Some(from_utf8_lossy(slice))
+                any_field = true
+                t += 1
+                continue
+            }
+            if in_from_clause {
+                if extract_ip_str(slice) is .Some(ip) {
+                    if tok.in_bracket || (tok.in_comment && rec.from_ip is .None) {
+                        rec.from_ip = .Some(ip)
+                        any_field = true
+                    }
+                } else if tok.in_comment && is_domain_like(slice) && rec.from_iprev is .None {
+                    rec.from_iprev = .Some(from_utf8_lossy(slice))
+                    any_field = true
+                } else if tok.in_comment && is_email_like(slice) && rec.ident is .None {
+                    rec.ident = .Some(from_utf8_lossy(slice))
+                    any_field = true
+                }
+            }
+        }
+        t += 1
+    }
+
+    if any_field { .Some(rec) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 8601 Authentication-Results header parser
+// ---------------------------------------------------------------------------
+
+priv fn skip_auth_ws_comment(bytes: [u8], pos: u64, lim: u64) -> (u64, Option<str>) {
+    let i = pos
+    let comment: Option<str> = .None
+    while i < lim {
+        let b = bytes[i]
+        if is_ascii_ws(b) {
+            i += 1
+        } else if b == '(' {
+            let cs = i + 1
+            let depth: u64 = 1
+            i += 1
+            while i < lim && depth > 0 {
+                let c = bytes[i]
+                if c == '\\' && i + 1 < lim {
+                    i += 2
+                } else if c == '(' {
+                    depth += 1
+                    i += 1
+                } else if c == ')' {
+                    depth -= 1
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+            let ce = if depth == 0 && i > cs { i - 1 } else { i }
+            let ct = decode_comment_text(bytes[cs..ce])
+            if !ct.is_empty() && comment is .None {
+                comment = .Some(ct)
+            }
+        } else {
+            break
+        }
+    }
+    (i, comment)
+}
+
+priv fn read_auth_token(bytes: [u8], pos: u64, lim: u64) -> (str, u64) {
+    let i = pos
+    if i < lim && bytes[i] == '"' {
+        i += 1
+        let buf = std.bytes.Bytes.new()
+        let esc = false
+        while i < lim {
+            let c = bytes[i]
+            if esc {
+                buf.push_byte(c)
+                esc = false
+                i += 1
+            } else if c == '\\' {
+                esc = true
+                i += 1
+            } else if c == '"' {
+                i += 1
+                break
+            } else if c == '\r' || c == '\n' {
+                i += 1
+            } else {
+                buf.push_byte(c)
+                i += 1
+            }
+        }
+        return (from_utf8_lossy(buf.view_of()), i)
+    }
+    let start = i
+    while i < lim && !is_ascii_ws(bytes[i]) && bytes[i] != ';' && bytes[i] != '=' && bytes[i] != '(' {
+        i += 1
+    }
+    (from_utf8_lossy(bytes[start..i]), i)
+}
+
+priv fn read_auth_prop_value(bytes: [u8], pos: u64, lim: u64) -> (str, u64) {
+    let i = pos
+    if i < lim && bytes[i] == '"' {
+        return read_auth_token(bytes, i, lim)
+    }
+    let start = i
+    while i < lim && !is_ascii_ws(bytes[i]) && bytes[i] != ';' && bytes[i] != '(' {
+        i += 1
+    }
+    (from_utf8_lossy(bytes[start..i]), i)
+}
+
+/// Parses an RFC 8601 `Authentication-Results` header (`authserv-id [ver]; method=result props...; ...`).
+pub fn parse_authentication_results(raw: [u8]) -> Option<AuthResults> {
+    let lim = first_field_end(raw)
+    let (p0, _) = skip_auth_ws_comment(raw, 0, lim)
+    if p0 >= lim { return .None }
+
+    // Read authserv-id
+    let (authserv_id, p1) = read_auth_token(raw, p0, lim)
+    if authserv_id.is_empty() { return .None }
+
+    // Optional integer version before first ';'
+    let (p2, _) = skip_auth_ws_comment(raw, p1, lim)
+    let version: Option<u32> = .None
+    let cur = p2
+    if cur < lim && raw[cur] != ';' {
+        let (ver_tok, p3) = read_auth_token(raw, cur, lim)
+        let vb: [u8] = ver_tok
+        if parse_u32_digits(vb) is .Some(v) {
+            version = .Some(v)
+        }
+        cur = p3
+    }
+
+    // Advance to first ';'
+    while cur < lim && raw[cur] != ';' { cur += 1 }
+    if cur < lim && raw[cur] == ';' { cur += 1 }
+
+    let results: Vec<AuthResult> = []
+    while cur < lim {
+        // Find end of this ';'-delimited clause (respecting quotes and comments)
+        let clause_start = cur
+        let in_q = false
+        let esc = false
+        let depth: u64 = 0
+        while cur < lim {
+            let c = raw[cur]
+            if esc {
+                esc = false
+                cur += 1
+            } else if in_q {
+                if c == '\\' { esc = true } else if c == '"' { in_q = false }
+                cur += 1
+            } else if depth > 0 {
+                if c == '\\' && cur + 1 < lim {
+                    cur += 2
+                } else if c == '(' {
+                    depth += 1
+                    cur += 1
+                } else if c == ')' {
+                    depth -= 1
+                    cur += 1
+                } else {
+                    cur += 1
+                }
+            } else if c == '"' {
+                in_q = true
+                cur += 1
+            } else if c == '(' {
+                depth = 1
+                cur += 1
+            } else if c == ';' {
+                break
+            } else {
+                cur += 1
+            }
+        }
+        let clause_end = cur
+        if cur < lim && raw[cur] == ';' { cur += 1 }
+
+        let (k, _) = skip_auth_ws_comment(raw, clause_start, clause_end)
+        if k >= clause_end { continue }
+
+        // Read method[/version]
+        let (method_raw, k2) = read_auth_token(raw, k, clause_end)
+        if str_eq_ignore_case(method_raw, "none") {
+            continue
+        }
+        let (k3, _) = skip_auth_ws_comment(raw, k2, clause_end)
+        if k3 >= clause_end || raw[k3] != '=' { continue }
+        let (k4, _) = skip_auth_ws_comment(raw, k3 + 1, clause_end)
+        let (res_tok, k5) = read_auth_token(raw, k4, clause_end)
+        if res_tok.is_empty() { continue }
+
+        // Split method/version
+        let method_b: [u8] = method_raw
+        let slash: Option<u64> = .None
+        for si in 0..method_b.len() {
+            if method_b[si] == '/' {
+                slash = .Some(si)
+                break
+            }
+        }
+        let (method_name, method_ver): (str, Option<str>) = if slash is .Some(sp) {
+            (
+                ascii_lower_from_bytes(method_b[0..sp]),
+                .Some(from_utf8_lossy(method_b[sp + 1..method_b.len()])),
+            )
+        } else {
+            (ascii_lower_from_bytes(method_b), .None)
+        }
+        let result_lower = ascii_lower_from_bytes(res_tok)
+
+        // Optional comment (reason) and ptype.property=value pairs
+        let (p, reason_opt) = skip_auth_ws_comment(raw, k5, clause_end)
+        let reason: Option<str> = reason_opt
+        let props: Vec<AuthProp> = []
+        while p < clause_end {
+            let (pk, c_opt) = skip_auth_ws_comment(raw, p, clause_end)
+            if reason is .None && c_opt is .Some(ct) {
+                reason = .Some(ct)
+            }
+            if pk >= clause_end { break }
+            let (prop_key, pk2) = read_auth_token(raw, pk, clause_end)
+            let (pk3, _) = skip_auth_ws_comment(raw, pk2, clause_end)
+            if pk3 >= clause_end || raw[pk3] != '=' {
+                p = if pk3 > pk { pk3 } else { pk + 1 }
+                continue
+            }
+            let (pk4, _) = skip_auth_ws_comment(raw, pk3 + 1, clause_end)
+            let (prop_val, pk5) = read_auth_prop_value(raw, pk4, clause_end)
+            p = pk5
+
+            // Handle `reason=...` as explicit reason or split `ptype.property`
+            if str_eq_ignore_case(prop_key, "reason") {
+                reason = .Some(prop_val)
+            } else {
+                let kb: [u8] = prop_key
+                let dot: Option<u64> = .None
+                for di in 0..kb.len() {
+                    if kb[di] == '.' {
+                        dot = .Some(di)
+                        break
+                    }
+                }
+                if dot is .Some(dp) {
+                    props.push(AuthProp {
+                        ptype: ascii_lower_from_bytes(kb[0..dp]),
+                        property: ascii_lower_from_bytes(kb[dp + 1..kb.len()]),
+                        value: prop_val,
+                    })
+                } else {
+                    props.push(AuthProp {
+                        ptype: "",
+                        property: ascii_lower_from_bytes(kb),
+                        value: prop_val,
+                    })
+                }
+            }
+        }
+        results.push(AuthResult {
+            method: method_name,
+            version: method_ver,
+            result: result_lower,
+            reason,
+            props,
+        })
+    }
+
+    .Some(AuthResults { authserv_id, version, results })
+}
+
+// ---------------------------------------------------------------------------
+// Thread name extraction (RFC 5256 Section 2.1)
+// ---------------------------------------------------------------------------
+
+priv fn is_reply_or_fwd_prefix(low: str) -> bool {
+    match low {
+        "re" | "res" | "resp" | "resposta" | "respuesta" | "rsp" | "ref" | "rep" | "reponse"
+            | "aw" | "antw" | "antwort" | "antwoord" | "sv" | "svar" | "svara" | "r" | "ri" | "rif"
+            | "odp" | "odg" | "fwd" | "fw" | "rv" | "reenviado" | "enc" | "encaminhado"
+            | "tr" | "transfert" | "wg" | "weitergeleitet" | "vs" | "vb" | "vl" | "i" => true,
+        _ => false,
+    }
+}
+
+/// Strips reply/forward prefixes (`Re:`, `Res:`, `Fwd:`, `Enc:`, `Re[2]:`), bracketed list tags
+/// (`[list]`), and trailing `(fwd)` markers to derive the canonical thread subject.
+pub fn thread_name(subject: str) -> str {
+    let b: [u8] = subject
+    let n = b.len()
+    let start: u64 = 0
+    let end: u64 = n
+    // Trim leading/trailing spaces
+    while start < end && is_ascii_ws(b[start]) { start += 1 }
+    while end > start && is_ascii_ws(b[end - 1]) { end -= 1 }
+
+    // Repeatedly strip leading prefixes and bracketed list tags
+    let changed = true
+    while changed && start < end {
+        changed = false
+        while start < end && is_ascii_ws(b[start]) { start += 1 }
+        if start >= end { break }
+        if b[start] == '[' {
+            // Find matching ']'
+            let j = start + 1
+            while j < end && b[j] != ']' && b[j] != '[' { j += 1 }
+            if j < end && b[j] == ']' {
+                // Check for `[fwd: real subject]`
+                let inner_s = start + 1
+                while inner_s < j && is_ascii_ws(b[inner_s]) { inner_s += 1 }
+                let col = inner_s
+                while col < j && b[col] != ':' { col += 1 }
+                if col < j {
+                    let pfx = ascii_lower_from_bytes(b[inner_s..col])
+                    if pfx == "fwd" || pfx == "fw" || pfx == "enc" {
+                        let rest_s = col + 1
+                        while rest_s < j && is_ascii_ws(b[rest_s]) { rest_s += 1 }
+                        if rest_s < j && j + 1 >= end {
+                            start = rest_s
+                            end = j
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                if j + 1 < end {
+                    start = j + 1
+                    changed = true
+                    continue
+                }
+            }
+        }
+        // Check `Prefix:` or `Prefix[N]:`
+        let j = start
+        while j < end && j - start <= 20 && b[j] != ':' && b[j] != '[' && !is_ascii_ws(b[j]) {
+            j += 1
+        }
+        let word_end = j
+        if word_end > start {
+            // Optional `[digits]`
+            let k = word_end
+            while k < end && is_blank(b[k]) { k += 1 }
+            if k < end && b[k] == '[' {
+                let m = k + 1
+                while m < end && b[m] != ']' { m += 1 }
+                if m < end && b[m] == ']' {
+                    k = m + 1
+                    while k < end && is_blank(b[k]) { k += 1 }
+                }
+            }
+            if k < end && b[k] == ':' {
+                // Avoid stripping URL schemes like `https://`
+                if !(k + 2 < end && b[k + 1] == '/' && b[k + 2] == '/') {
+                    let low = ascii_lower_from_bytes(b[start..word_end])
+                    if is_reply_or_fwd_prefix(low) {
+                        start = k + 1
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // Strip trailing `(fwd)` / `(fw)` / `(enc)`
+    let trim_tail = true
+    while trim_tail && start < end {
+        trim_tail = false
+        while end > start && is_ascii_ws(b[end - 1]) { end -= 1 }
+        if end > start + 2 && b[end - 1] == ')' {
+            let p = end - 2
+            while p > start && b[p] != '(' && b[p] != ')' { p -= 1 }
+            if b[p] == '(' {
+                let low = ascii_lower_from_bytes(b[p + 1..end - 1])
+                if low == "fwd" || low == "fw" || low == "enc" || low == "reenviado" {
+                    end = p
+                    trim_tail = true
+                }
+            }
+        }
+    }
+    while start < end && is_ascii_ws(b[start]) { start += 1 }
+    while end > start && is_ascii_ws(b[end - 1]) { end -= 1 }
+    from_utf8_lossy(b[start..end])
+}

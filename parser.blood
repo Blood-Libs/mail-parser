@@ -1,0 +1,1864 @@
+/// Fault-tolerant RFC 5322 / MIME / Multipart parser and high-level `Message` API.
+namespace mail_parser
+
+priv const DEFAULT_MAX_DEPTH: u64 = 64
+priv const DEFAULT_MAX_PARTS: u64 = 10_000
+priv const DEFAULT_MAX_ENCODED_NESTING: u64 = 3
+priv const DEFAULT_MAX_HEADERS: u64 = 65_536
+priv const DEFAULT_MAX_HEADER_SIZE: u64 = 1_048_576
+
+// ---------------------------------------------------------------------------
+// Public configuration & message structs
+// ---------------------------------------------------------------------------
+
+/// Custom header-form override registered on a [[MessageParser]].
+@derive(Eq, Show)
+pub struct CustomHeaderRule {
+    pub name: str
+    pub form: HeaderForm
+}
+
+/// Configurable, reusable RFC 5322 / MIME message parser (`caps: []`, pure in-memory `[u8]`).
+@derive(Eq, Show)
+pub struct MessageParser {
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH
+    pub max_parts: u64 = DEFAULT_MAX_PARTS
+    pub max_encoded_nesting: u64 = DEFAULT_MAX_ENCODED_NESTING
+    pub max_headers: u64 = DEFAULT_MAX_HEADERS
+    pub max_header_size: u64 = DEFAULT_MAX_HEADER_SIZE
+    pub unknown_headers: HeaderForm = .Raw
+    pub custom_headers: Vec<CustomHeaderRule> = []
+}
+
+/// Creates a parser with default RFC 5322/MIME rules and DoS limits.
+pub fn MessageParser.new() -> MessageParser {
+    MessageParser {}
+}
+
+pub fn MessageParser.with_max_depth(move p: MessageParser, depth: u64) -> MessageParser {
+    MessageParser { max_depth: if depth == 0 { 1 } else { depth }, ..p }
+}
+
+pub fn MessageParser.with_max_parts(move p: MessageParser, parts: u64) -> MessageParser {
+    MessageParser { max_parts: if parts == 0 { 1 } else { parts }, ..p }
+}
+
+pub fn MessageParser.with_max_encoded_nesting(move p: MessageParser, levels: u64) -> MessageParser {
+    MessageParser { max_encoded_nesting: levels, ..p }
+}
+
+pub fn MessageParser.with_max_headers(move p: MessageParser, fields: u64) -> MessageParser {
+    MessageParser { max_headers: fields, ..p }
+}
+
+pub fn MessageParser.with_max_header_size(move p: MessageParser, size: u64) -> MessageParser {
+    MessageParser { max_header_size: size, ..p }
+}
+
+pub fn MessageParser.with_unknown_headers(move p: MessageParser, form: HeaderForm) -> MessageParser {
+    MessageParser { unknown_headers: form, ..p }
+}
+
+pub fn MessageParser.with_header(move p: MessageParser, name: str, form: HeaderForm) -> MessageParser {
+    let rules = p.custom_headers
+    let updated = for r in mut rules {
+        if str_eq_ignore_case(r.name, name) {
+            r.form = form
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        rules.push(CustomHeaderRule { name: name.clone(), form })
+    }
+    MessageParser { custom_headers: move rules, ..p }
+}
+
+/// A MIME part inside a parsed [[Message]]. Bodies are decoded lazily via [[Message]] accessors.
+@derive(Eq, Show)
+pub struct MessagePart {
+    pub id: u64
+    pub parent: Option<u64>
+    pub message_id: u64
+    pub source_index: u64
+    pub offset_header: u64
+    pub offset_body: u64
+    pub offset_end: u64
+    pub headers: Vec<Header>
+    pub content_type: Option<ContentType>
+    pub content_disposition: Option<ContentType>
+    pub encoding: Encoding
+    pub unknown_encoding: bool
+    pub kind: PartKind
+    pub role: PartRole
+    pub flags: PartFlags
+    pub is_inline: bool
+    pub in_text_body: bool
+    pub in_html_body: bool
+    pub is_attachment: bool
+    pub children: Vec<u64>
+    pub boundary: Option<str>
+    pub delimiter: Option<str>
+}
+
+pub fn MessagePart.is_text(p: MessagePart) -> bool {
+    p.kind is .Text | .Html
+}
+
+pub fn MessagePart.is_html(p: MessagePart) -> bool {
+    p.kind is .Html
+}
+
+pub fn MessagePart.is_multipart(p: MessagePart) -> bool {
+    p.kind is .Multipart
+}
+
+pub fn MessagePart.is_message(p: MessagePart) -> bool {
+    p.kind is .Message { .. }
+}
+
+pub fn MessagePart.has_problems(p: MessagePart) -> bool {
+    !p.flags.is_empty()
+}
+
+pub fn MessagePart.nested_message_id(p: MessagePart) -> Option<u64> {
+    match p.kind {
+        .Message { nested_index } => .Some(nested_index),
+        _ => .None,
+    }
+}
+
+/// Returns the filename from `Content-Disposition: ...; filename=...`, falling back to `Content-Type: ...; name=...`.
+pub fn MessagePart.attachment_name(p: MessagePart) -> Option<str> {
+    if p.content_disposition is .Some(cd) {
+        if cd.filename() is .Some(fn_val) {
+            if !fn_val.is_empty() { return .Some(fn_val) }
+        }
+    }
+    if p.content_type is .Some(ct) {
+        if ct.name() is .Some(nm) {
+            if !nm.is_empty() { return .Some(nm) }
+        }
+    }
+    .None
+}
+
+/// Returns the `Content-ID` header value (without `< >`), if present.
+pub fn MessagePart.content_id(p: MessagePart) -> Option<str> {
+    let found: Option<str> = .None
+    for h in p.headers {
+        if h.name is .ContentId {
+            if h.value.as_text() is .Some(t) {
+                found = .Some(t)
+            }
+        }
+    }
+    found
+}
+
+/// Returns the declared `charset` parameter on `Content-Type`, if present.
+pub fn MessagePart.charset_label(p: MessagePart) -> Option<str> {
+    if p.content_type is .Some(ct) { ct.charset() } else { .None }
+}
+
+/// Resolves the declared `charset` parameter into a supported [[Charset]].
+pub fn MessagePart.charset(p: MessagePart) -> Option<Charset> {
+    let label = p.charset_label()?
+    Charset.from_label_str(label)
+}
+
+/// Looks up the last header matching `name` (ASCII case-insensitive) on this part.
+pub fn MessagePart.header(p: MessagePart, name: str) -> Option<Header> {
+    let found: Option<Header> = .None
+    for h in p.headers {
+        if str_eq_ignore_case(h.raw_name, name) {
+            found = .Some(h.clone())
+        }
+    }
+    found
+}
+
+/// Structural index for a message (root message 0 or nested `message/rfc822` messages 1..N).
+@derive(Eq, Show)
+pub struct MessageEntry {
+    pub id: u64
+    pub root_part: u64
+    pub has_root: bool
+    pub container_part: Option<u64>
+    pub source_index: u64
+    pub text_body: Vec<u64>
+    pub html_body: Vec<u64>
+    pub attachments: Vec<u64>
+    pub inline_attachments: Vec<u64>
+}
+
+/// A parsed RFC 5322 / MIME email message with lazy body decoding.
+@derive(Eq, Show)
+pub struct Message {
+    priv raw: Vec<u8>
+    priv decoded_sources: Vec<Vec<u8>>
+    pub parts: Vec<MessagePart>
+    pub messages: Vec<MessageEntry>
+    pub active_message: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Internal MIME classification & parser state
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Copy)
+priv enum MimeType {
+    MultipartMixed,
+    MultipartAlternative,
+    MultipartRelated,
+    MultipartDigest,
+    MultipartSigned,
+    TextPlain,
+    TextHtml,
+    TextOther,
+    InlineMedia,
+    Message,
+    Other,
+}
+
+@derive(Eq, Copy)
+priv enum DispositionKind {
+    None,
+    Inline,
+    Attachment,
+    Other,
+}
+
+@derive(Copy)
+priv struct MimeClass {
+    is_multipart: bool
+    is_inline_default: bool
+    is_text: bool
+    mime_type: MimeType
+}
+
+priv fn classify_mime(ct_opt: Option<ContentType>, parent_mime: MimeType) -> MimeClass {
+    if ct_opt is .Some(ct) {
+        let sub = ct.subtype ?? ""
+        if ct.ctype == "multipart" {
+            let mt = match sub {
+                "mixed" => MimeType.MultipartMixed,
+                "alternative" => MimeType.MultipartAlternative,
+                "related" => MimeType.MultipartRelated,
+                "digest" => MimeType.MultipartDigest,
+                "signed" => MimeType.MultipartSigned,
+                _ => MimeType.Other,
+            }
+            MimeClass { is_multipart: true, is_inline_default: false, is_text: false, mime_type: mt }
+        } else if ct.ctype == "text" {
+            if sub == "plain" || sub == "" {
+                MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
+            } else if sub == "html" {
+                MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextHtml }
+            } else {
+                MimeClass { is_multipart: false, is_inline_default: false, is_text: true, mime_type: .TextOther }
+            }
+        } else if ct.ctype == "image" || ct.ctype == "audio" || ct.ctype == "video" {
+            MimeClass { is_multipart: false, is_inline_default: true, is_text: false, mime_type: .InlineMedia }
+        } else if ct.ctype == "message" && (sub == "rfc822" || sub == "global") {
+            MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Message }
+        } else {
+            MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Other }
+        }
+    } else if parent_mime is .MultipartDigest {
+        MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Message }
+    } else {
+        MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
+    }
+}
+
+priv fn classify_disposition(cd_opt: Option<ContentType>) -> DispositionKind {
+    if cd_opt is .Some(cd) {
+        if cd.ctype == "inline" {
+            .Inline
+        } else if cd.ctype == "attachment" {
+            .Attachment
+        } else {
+            .Other
+        }
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+priv struct Delimiter {
+    frame_idx: u64
+    line: u64
+    next: u64
+    is_close: bool
+    fallback: bool
+}
+
+priv fn line_after(raw: [u8], from: u64) -> u64 {
+    let n = raw.len()
+    let i = from
+    while i < n {
+        if raw[i] == '\n' {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn delimiter_at_line(raw: [u8], line: u64, frame_idx: u64, boundary: [u8]) -> Option<Delimiter> {
+    let n = raw.len()
+    let blen = boundary.len()
+    if blen == 0 || line + 2 + blen > n { return .None }
+    if raw[line] != '-' || raw[line + 1] != '-' { return .None }
+    for j in 0..blen {
+        if raw[line + 2 + j] != boundary[j] { return .None }
+    }
+    let after = line + 2 + blen
+    let is_close = if after + 1 < n && raw[after] == '-' && raw[after + 1] == '-' {
+        true
+    } else if after == n || raw[after] == '\n' || raw[after] == '\r' || raw[after] == ' ' || raw[after] == '\t' {
+        false
+    } else {
+        return .None
+    }
+    .Some(Delimiter {
+        frame_idx,
+        line,
+        next: line_after(raw, after),
+        is_close,
+        fallback: false,
+    })
+}
+
+priv fn delimiter_mid_line(raw: [u8], from: u64, limit: u64, frame_idx: u64, boundary: [u8]) -> Option<Delimiter> {
+    let blen = boundary.len()
+    let lim = if limit <= raw.len() { limit } else { raw.len() }
+    if blen == 0 || from + 2 + blen > lim { return .None }
+    let i = from
+    let max_start = lim - (2 + blen)
+    while i <= max_start {
+        if raw[i] == '-' && raw[i + 1] == '-' {
+            let matched = for j in 0..blen {
+                if raw[i + 2 + j] != boundary[j] { break false }
+            } else {
+                true
+            }
+            if matched {
+                let after = i + 2 + blen
+                let is_close = after + 1 < raw.len() && raw[after] == '-' && raw[after + 1] == '-'
+                return .Some(Delimiter {
+                    frame_idx,
+                    line: i,
+                    next: line_after(raw, after),
+                    is_close,
+                    fallback: true,
+                })
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn delimiter_content_end(raw: [u8], delim_line: u64, floor: u64) -> u64 {
+    if delim_line <= floor { return floor }
+    let end = delim_line
+    if raw[end - 1] == '\n' {
+        end -= 1
+        if end > floor && raw[end - 1] == '\r' {
+            end -= 1
+        }
+    }
+    end
+}
+
+priv struct ParseFrame {
+    is_multipart: bool
+    part_id: u64
+    message_id: u64
+    mime_type: MimeType
+    boundary: str
+    in_alternative: bool
+    parts_seen: u64
+    html_mark: u64
+    text_mark: u64
+    need_html_body: bool
+    need_text_body: bool
+    closed: bool
+    // For encoded nested message frames
+    is_encoded_msg: bool
+    parent_source: u64
+    parent_base: u64
+    resume_delim: Option<Delimiter>
+}
+
+@derive(Copy)
+priv enum BlockTerm {
+    Blank,
+    Delim(Delimiter),
+    Eof,
+}
+
+priv struct HeaderBlockResult {
+    body: u64
+    term: BlockTerm
+    headers: Vec<Header>
+    content_type: Option<ContentType>
+    content_disposition: Option<ContentType>
+    encoding: Encoding
+    unknown_encoding: bool
+    skipped: bool
+}
+
+priv fn is_header_line_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn resolve_header_form(conf: MessageParser, hname: HeaderName, raw_name: [u8]) -> HeaderForm {
+    // MIME structural headers always retain their MIME form
+    match hname {
+        .ContentType | .ContentDisposition => return .ContentType,
+        .ContentTransferEncoding => return .Text,
+        _ => ()
+    }
+    for rule in conf.custom_headers {
+        let rb: [u8] = rule.name
+        if bytes_eq_ignore_case(raw_name, rb) {
+            return rule.form
+        }
+    }
+    match hname {
+        .Other(_) => conf.unknown_headers,
+        _ => default_header_form(hname),
+    }
+}
+
+priv fn find_open_delimiter_at(frames: Vec<ParseFrame>, base: u64, src: [u8], line: u64) -> Option<Delimiter> {
+    if frames.len() <= base { return .None }
+    let idx = frames.len()
+    while idx > base {
+        idx -= 1
+        let f = frames[idx]
+        if f.is_multipart && !f.boundary.is_empty() {
+            let bb: [u8] = f.boundary
+            if delimiter_at_line(src, line, idx, bb) is .Some(d) {
+                return .Some(d)
+            }
+        }
+    }
+    .None
+}
+
+priv fn seek_next_delimiter(frames: Vec<ParseFrame>, base: u64, src: [u8], from: u64) -> Option<Delimiter> {
+    let has_mp = for idx in base..frames.len() {
+        if frames[idx].is_multipart && !frames[idx].boundary.is_empty() { break true }
+    } else {
+        false
+    }
+    if !has_mp { return .None }
+    let n = src.len()
+    let line = from
+    // If `from` is not at start of line, still check at `from` first (matches RFC 2046 preamble-less multipart)
+    while line < n {
+        if line + 1 < n && src[line] == '-' && src[line + 1] == '-' {
+            if find_open_delimiter_at(frames, base, src, line) is .Some(d) {
+                return .Some(d)
+            }
+        }
+        // Advance to next line start
+        let i = line
+        while i < n && src[i] != '\n' { i += 1 }
+        line = if i < n { i + 1 } else { n }
+    }
+    .None
+}
+
+priv fn parse_header_block(
+    conf: MessageParser,
+    frames: Vec<ParseFrame>,
+    base: u64,
+    src: [u8],
+    offset: u64,
+    mut total_headers: u64,
+) -> HeaderBlockResult {
+    let headers: Vec<Header> = []
+    let content_type: Option<ContentType> = .None
+    let content_disposition: Option<ContentType> = .None
+    let encoding = Encoding.None
+    let unknown_encoding = false
+    let skipped = false
+    let n = src.len()
+    let block_limit = if conf.max_header_size > n - offset { n } else { offset + conf.max_header_size }
+    let line = offset
+
+    while line < n {
+        // Check if an open multipart boundary cuts the header block
+        if line + 1 < n && src[line] == '-' && src[line + 1] == '-' {
+            if find_open_delimiter_at(frames, base, src, line) is .Some(d) {
+                return HeaderBlockResult {
+                    body: d.line,
+                    term: .Delim(d),
+                    headers,
+                    content_type,
+                    content_disposition,
+                    encoding,
+                    unknown_encoding,
+                    skipped,
+                }
+            }
+        }
+        // Check blank line
+        let s = line
+        while s < n && is_header_line_space(src[s]) { s += 1 }
+        if s >= n {
+            return HeaderBlockResult {
+                body: n,
+                term: .Eof,
+                headers,
+                content_type,
+                content_disposition,
+                encoding,
+                unknown_encoding,
+                skipped,
+            }
+        }
+        if src[s] == '\n' {
+            return HeaderBlockResult {
+                body: s + 1,
+                term: .Blank,
+                headers,
+                content_type,
+                content_disposition,
+                encoding,
+                unknown_encoding,
+                skipped,
+            }
+        }
+        // Find unfolded end of this header field
+        let field_start = s
+        let field_end = field_start + first_field_end(src[field_start..n])
+        // Find ':' before first '\n'
+        let colon: Option<u64> = .None
+        let first_nl = field_end
+        let k = field_start
+        // Skip leading ':' if pathological
+        while k < field_end && src[k] == ':' { k += 1 }
+        while k < field_end {
+            if src[k] == ':' {
+                colon = .Some(k)
+                break
+            }
+            if src[k] == '\n' {
+                first_nl = k + 1
+                break
+            }
+            k += 1
+        }
+        let .Some(col_pos) = colon else {
+            // Line without ':' (e.g. mbox "From ..." envelope line or stray junk): skip this line
+            line = first_nl
+            continue
+        }
+        let name_end = col_pos
+        while name_end > field_start && is_blank(src[name_end - 1]) {
+            name_end -= 1
+        }
+        if name_end == field_start {
+            line = field_end
+            continue
+        }
+        let val_start = col_pos + 1
+        if !skipped && field_end <= block_limit && total_headers < conf.max_headers {
+            let raw_name_slice = src[field_start..name_end]
+            let raw_val_slice = src[val_start..field_end]
+            let hname = HeaderName.from_bytes(raw_name_slice)
+            let form = resolve_header_form(conf, hname, raw_name_slice)
+            let hval = form.parse(raw_val_slice)
+            match hname {
+                .ContentType => {
+                    if hval.as_content_type() is .Some(ct) {
+                        content_type = .Some(ct)
+                    }
+                }
+                .ContentDisposition => {
+                    if hval.as_content_type() is .Some(cd) {
+                        content_disposition = .Some(cd)
+                    }
+                }
+                .ContentTransferEncoding => {
+                    let (enc, known) = parse_transfer_encoding(raw_val_slice)
+                    encoding = enc
+                    unknown_encoding = !known
+                }
+                _ => ()
+            }
+            headers.push(Header {
+                name: move hname,
+                raw_name: from_utf8_lossy(raw_name_slice),
+                raw_value: from_utf8_lossy(raw_val_slice),
+                value: move hval,
+                offset_field: field_start,
+                offset_start: val_start,
+                offset_end: field_end,
+            })
+            total_headers += 1
+        } else {
+            skipped = true
+        }
+        line = field_end
+    }
+
+    HeaderBlockResult {
+        body: n,
+        term: .Eof,
+        headers,
+        content_type,
+        content_disposition,
+        encoding,
+        unknown_encoding,
+        skipped,
+    }
+}
+
+priv fn get_source_bytes(raw: Vec<u8>, decoded_sources: Vec<Vec<u8>>, source_index: u64) -> [u8] {
+    if source_index == 0 {
+        raw.view_of()
+    } else if source_index - 1 < decoded_sources.len() {
+        decoded_sources[source_index - 1].view_of()
+    } else {
+        raw.view_of()[0..0]
+    }
+}
+
+priv fn part_has_name(ct_opt: Option<ContentType>, cd_opt: Option<ContentType>) -> bool {
+    if cd_opt is .Some(cd) {
+        if cd.filename() is .Some(f) {
+            if !f.is_empty() { return true }
+        }
+    }
+    if ct_opt is .Some(ct) {
+        if ct.name() is .Some(n) {
+            if !n.is_empty() { return true }
+        }
+    }
+    false
+}
+
+/// Applies RFC 8621 Section 4.1.4 classification to a leaf part inside the current container frame.
+priv fn classify_leaf_part(
+    mut frame: ParseFrame,
+    mut msg_entry: MessageEntry,
+    part_id: u64,
+    mclass: MimeClass,
+    disp: DispositionKind,
+    has_name: bool,
+) -> (PartKind, PartRole, bool, bool, bool, bool) {
+    // Determine inline rendering
+    let is_first = frame.parts_seen == 1
+    let renders_inline = match disp {
+        .Inline => true,
+        .None => (frame.mime_type is .MultipartRelated) && !is_first,
+        .Attachment | .Other => false,
+    }
+
+    // Determine RFC 8621 body lists vs attachment
+    let is_media = mclass.mime_type is .InlineMedia
+    let body_eligible = mclass.is_inline_default
+        && !(disp is .Attachment)
+        && (is_first || (!(frame.mime_type is .MultipartRelated) && (is_media || !has_name)))
+
+    let in_text = false
+    let in_html = false
+    let is_att = false
+
+    if !body_eligible {
+        is_att = true
+    } else if frame.mime_type is .MultipartAlternative {
+        match mclass.mime_type {
+            .TextPlain => {
+                in_text = frame.need_text_body
+            }
+            .TextHtml => {
+                in_html = frame.need_html_body
+            }
+            _ => {
+                is_att = true
+            }
+        }
+    } else {
+        if frame.in_alternative {
+            match mclass.mime_type {
+                .TextPlain => { frame.need_html_body = false }
+                .TextHtml => { frame.need_text_body = false }
+                _ => ()
+            }
+        }
+        in_text = frame.need_text_body
+        in_html = frame.need_html_body
+        is_att = is_media && !(frame.need_text_body && frame.need_html_body)
+    }
+
+    let kind = if mclass.mime_type is .TextHtml && mclass.is_text {
+        PartKind.Html
+    } else if mclass.is_text {
+        PartKind.Text
+    } else if renders_inline {
+        PartKind.InlineBinary
+    } else {
+        PartKind.Binary
+    }
+
+    if in_text { msg_entry.text_body.push(part_id) }
+    if in_html { msg_entry.html_body.push(part_id) }
+    if is_att && !renders_inline {
+        msg_entry.attachments.push(part_id)
+    }
+    if renders_inline && (kind is .InlineBinary || is_att) {
+        msg_entry.inline_attachments.push(part_id)
+    }
+
+    let role = if in_text && in_html && mclass.is_text {
+        PartRole.CopiedBody
+    } else if in_text && mclass.is_text {
+        PartRole.TextBody
+    } else if in_html && mclass.is_text {
+        PartRole.HtmlBody
+    } else if (in_text || in_html) && is_media {
+        PartRole.MediaBody
+    } else if is_att || renders_inline {
+        PartRole.Attachment
+    } else {
+        PartRole.Dropped
+    }
+
+    (kind, role, renders_inline, in_text, in_html, is_att)
+}
+
+/// Closes a multipart container, handling RFC 8621 `multipart/alternative` fallback copying
+/// (so an HTML-only alternative populates `text_body` and a plain-only alternative populates `html_body`).
+priv fn finalize_multipart_frame(
+    frame: ParseFrame,
+    mut parts: Vec<MessagePart>,
+    mut messages: Vec<MessageEntry>,
+    end_offset: u64,
+    was_closed: bool,
+) {
+    let pid = frame.part_id
+    if pid < parts.len() {
+        parts[pid].offset_end = end_offset
+        if !was_closed {
+            parts[pid].flags = parts[pid].flags.with_flag(FLAG_UNTERMINATED)
+        }
+    }
+    if frame.mime_type is .MultipartAlternative && frame.need_text_body && frame.need_html_body {
+        let mid = frame.message_id
+        if mid < messages.len() {
+            let text_added = messages[mid].text_body.len() > frame.text_mark
+            let html_added = messages[mid].html_body.len() > frame.html_mark
+            if text_added && !html_added {
+                let start = frame.text_mark
+                let end = messages[mid].text_body.len()
+                for idx in start..end {
+                    let cp_id = messages[mid].text_body[idx]
+                    messages[mid].html_body.push(cp_id)
+                    if cp_id < parts.len() {
+                        parts[cp_id].in_html_body = true
+                        parts[cp_id].role = .CopiedBody
+                    }
+                }
+            } else if html_added && !text_added {
+                let start = frame.html_mark
+                let end = messages[mid].html_body.len()
+                for idx in start..end {
+                    let cp_id = messages[mid].html_body[idx]
+                    messages[mid].text_body.push(cp_id)
+                    if cp_id < parts.len() {
+                        parts[cp_id].in_text_body = true
+                        parts[cp_id].role = .CopiedBody
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn unwind_frames(
+    mut frames: Vec<ParseFrame>,
+    target_len: u64,
+    src: [u8],
+    delim_opt: Option<Delimiter>,
+    mut parts: Vec<MessagePart>,
+    mut messages: Vec<MessageEntry>,
+) {
+    while frames.len() > target_len {
+        let popped = try frames.pop()
+        if popped is .Ok(frame) {
+            let end_off = if delim_opt is .Some(d) {
+                delimiter_content_end(src, d.line, 0)
+            } else {
+                src.len()
+            }
+            if frame.is_multipart {
+                finalize_multipart_frame(frame, mut parts, mut messages, end_off, frame.closed)
+            } else if !frame.is_encoded_msg {
+                // Unencoded nested message frame closing
+                let mid = frame.message_id
+                if mid < messages.len() {
+                    if messages[mid].has_root {
+                        let root_id = messages[mid].root_part
+                        if root_id < parts.len() && parts[root_id].offset_end < end_off {
+                            parts[root_id].offset_end = end_off
+                        }
+                    } else if frame.part_id < parts.len() {
+                        // Nested message/rfc822 had no parseable header block: fall back to Text leaf
+                        let cid = frame.part_id
+                        parts[cid].kind = .Text
+                        parts[cid].offset_end = end_off
+                        parts[cid].flags = parts[cid].flags.with_flag(FLAG_NO_BLANK_LINE)
+                    }
+                }
+                if frame.part_id < parts.len() {
+                    parts[frame.part_id].offset_end = end_off
+                }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+/// Core iterative parser implementation supporting full MIME trees, nested `message/rfc822`,
+/// and headers-only mode.
+priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Option<Message> {
+    let raw = input.to_vec()
+    let decoded_sources: Vec<Vec<u8>> = []
+    let parts: Vec<MessagePart> = []
+    let messages: Vec<MessageEntry> = []
+    let frames: Vec<ParseFrame> = []
+
+    // Open root message 0
+    messages.push(MessageEntry {
+        id: 0,
+        root_part: 0,
+        has_root: false,
+        container_part: .None,
+        source_index: 0,
+        text_body: [],
+        html_body: [],
+        attachments: [],
+        inline_attachments: [],
+    })
+    frames.push(ParseFrame {
+        is_multipart: false,
+        part_id: 0,
+        message_id: 0,
+        mime_type: .Message,
+        boundary: "",
+        in_alternative: false,
+        parts_seen: 0,
+        html_mark: 0,
+        text_mark: 0,
+        need_html_body: true,
+        need_text_body: true,
+        closed: false,
+        is_encoded_msg: false,
+        parent_source: 0,
+        parent_base: 0,
+        resume_delim: .None,
+    })
+
+    let source_index: u64 = 0
+    let base: u64 = 0
+    let encoded_depth: u64 = 0
+    let total_headers: u64 = 0
+    let offset: u64 = 0
+    let at_source_end = false
+    let stopped_limit = false
+
+    // Safety guard against malformed cycles: max loop iterations bounded by parts/input size
+    let max_steps: u64 = conf.max_parts * 8 + input.len() + 256
+    let step: u64 = 0
+
+    while !stopped_limit && step < max_steps {
+        step += 1
+        if at_source_end {
+            if source_index == 0 {
+                break
+            }
+            // Leave encoded nested message source
+            let cur_src = get_source_bytes(raw, decoded_sources, source_index)
+            unwind_frames(mut frames, base + 1, cur_src, .None, mut parts, mut messages)
+            let popped = try frames.pop()
+            let .Ok(enc_frame) = popped else { break }
+            let mid = enc_frame.message_id
+            if mid < messages.len() {
+                if messages[mid].has_root {
+                    let rpid = messages[mid].root_part
+                    if rpid < parts.len() {
+                        parts[rpid].offset_end = cur_src.len()
+                    }
+                } else if enc_frame.part_id < parts.len() {
+                    let cid = enc_frame.part_id
+                    parts[cid].kind = .Binary
+                    parts[cid].flags = parts[cid].flags.with_flag(FLAG_NO_BLANK_LINE)
+                }
+            }
+            source_index = enc_frame.parent_source
+            base = enc_frame.parent_base
+            if encoded_depth > 0 { encoded_depth -= 1 }
+            let parent_src = get_source_bytes(raw, decoded_sources, source_index)
+            // Advance along saved resume delimiter
+            let cur_delim = enc_frame.resume_delim
+            at_source_end = true
+            while cur_delim is .Some(d) {
+                unwind_frames(mut frames, d.frame_idx + 1, parent_src, .Some(d), mut parts, mut messages)
+                if !d.is_close {
+                    offset = d.next
+                    at_source_end = false
+                    break
+                }
+                // Close this multipart frame
+                if d.frame_idx < frames.len() {
+                    frames[d.frame_idx].closed = true
+                }
+                unwind_frames(mut frames, d.frame_idx, parent_src, .Some(d), mut parts, mut messages)
+                cur_delim = seek_next_delimiter(frames, base, parent_src, d.next)
+            }
+            continue
+        }
+
+        if parts.len() >= conf.max_parts {
+            stopped_limit = true
+            if !parts.is_empty() {
+                let last_id = parts.len() - 1
+                parts[last_id].flags = parts[last_id].flags.with_flag(FLAG_LIMIT_REACHED)
+            }
+            break
+        }
+
+        let src = get_source_bytes(raw, decoded_sources, source_index)
+        let block = parse_header_block(conf, frames, base, src, offset, mut total_headers)
+        let body_start = match block.term {
+            .Delim(d) => delimiter_content_end(src, d.line, offset),
+            .Blank | .Eof => block.body,
+        }
+
+        if frames.is_empty() {
+            at_source_end = true
+            continue
+        }
+        let top_idx = frames.len() - 1
+        let cur_msg_id = frames[top_idx].message_id
+        let in_multipart = frames[top_idx].is_multipart
+        let msg_empty = cur_msg_id < messages.len() && !messages[cur_msg_id].has_root
+
+        // Skip empty trailing/preamble blocks when no headers and (EOF or no blank line on empty message)
+        if block.headers.is_empty() && !block.skipped {
+            let is_eof = block.term is .Eof
+            let is_blank = block.term is .Blank
+            if is_eof || (!is_blank && !in_multipart && msg_empty) {
+                let next_d: Option<Delimiter> = match block.term {
+                    .Delim(d) => .Some(d),
+                    _ => .None,
+                }
+                at_source_end = true
+                let cur_delim = next_d
+                while cur_delim is .Some(d) {
+                    unwind_frames(mut frames, d.frame_idx + 1, src, .Some(d), mut parts, mut messages)
+                    if !d.is_close {
+                        offset = d.next
+                        at_source_end = false
+                        break
+                    }
+                    if d.frame_idx < frames.len() { frames[d.frame_idx].closed = true }
+                    unwind_frames(mut frames, d.frame_idx, src, .Some(d), mut parts, mut messages)
+                    cur_delim = seek_next_delimiter(frames, base, src, d.next)
+                }
+                continue
+            }
+        }
+
+        let part_id = parts.len()
+        frames[top_idx].parts_seen += 1
+        let parent_mime = frames[top_idx].mime_type
+        let parent_part: Option<u64> = if in_multipart {
+            let pp = frames[top_idx].part_id
+            if pp < parts.len() { parts[pp].children.push(part_id) }
+            .Some(pp)
+        } else {
+            .None
+        }
+        let part_delim: Option<str> = if in_multipart && !frames[top_idx].boundary.is_empty() {
+            .Some(frames[top_idx].boundary.clone())
+        } else {
+            .None
+        }
+
+        let mclass = classify_mime(block.content_type, parent_mime)
+        let disp = classify_disposition(block.content_disposition)
+        let has_name = part_has_name(block.content_type, block.content_disposition)
+        let mp_boundary: Option<str> = if mclass.is_multipart {
+            if block.content_type is .Some(ct) { ct.boundary() } else { .None }
+        } else {
+            .None
+        }
+
+        let init_flags = PartFlags.empty()
+        if !(block.term is .Blank) {
+            init_flags = init_flags.with_flag(FLAG_NO_BLANK_LINE)
+        }
+        if block.skipped {
+            init_flags = init_flags.with_flag(FLAG_HEADER_LIMIT)
+        }
+
+        parts.push(MessagePart {
+            id: part_id,
+            parent: parent_part,
+            message_id: cur_msg_id,
+            source_index,
+            offset_header: offset,
+            offset_body: body_start,
+            offset_end: body_start,
+            headers: move block.headers,
+            content_type: move block.content_type,
+            content_disposition: move block.content_disposition,
+            encoding: block.encoding,
+            unknown_encoding: block.unknown_encoding,
+            kind: .Text,
+            role: .Dropped,
+            flags: init_flags,
+            is_inline: false,
+            in_text_body: false,
+            in_html_body: false,
+            is_attachment: false,
+            children: [],
+            boundary: mp_boundary.clone(),
+            delimiter: part_delim,
+        })
+
+        if msg_empty && cur_msg_id < messages.len() {
+            messages[cur_msg_id].root_part = part_id
+            messages[cur_msg_id].has_root = true
+        }
+
+        // Fast headers-only exit
+        if headers_only {
+            parts[part_id].kind = if mclass.is_multipart {
+                .Multipart
+            } else if mclass.mime_type is .TextHtml {
+                .Html
+            } else if mclass.is_text {
+                .Text
+            } else {
+                .Binary
+            }
+            parts[part_id].role = if mclass.is_multipart { .Container } else { .Dropped }
+            parts[part_id].offset_end = src.len()
+            break
+        }
+
+        // 1. Multipart container handling
+        let known_delim: Option<Delimiter> = match block.term {
+            .Delim(d) => .Some(d),
+            _ => .None,
+        }
+        let handled_container = false
+        let effective_class = mclass
+        let pre_seek: Option<Delimiter> = known_delim
+        let has_pre_seek = known_delim is .Some(_)
+
+        if mp_boundary is .Some(bnd) {
+            if !bnd.is_empty() && known_delim is .None {
+                if frames.len() >= conf.max_depth {
+                    parts[part_id].flags = parts[part_id].flags.with_flag(FLAG_LIMIT_REACHED)
+                    effective_class = MimeClass { is_multipart: false, is_inline_default: false, is_text: true, mime_type: .TextOther }
+                } else {
+                    let parent_f = frames[top_idx]
+                    let html_m = if cur_msg_id < messages.len() { messages[cur_msg_id].html_body.len() } else { 0 }
+                    let text_m = if cur_msg_id < messages.len() { messages[cur_msg_id].text_body.len() } else { 0 }
+                    frames.push(ParseFrame {
+                        is_multipart: true,
+                        part_id,
+                        message_id: cur_msg_id,
+                        mime_type: mclass.mime_type,
+                        boundary: bnd.clone(),
+                        in_alternative: parent_f.in_alternative || (mclass.mime_type is .MultipartAlternative),
+                        parts_seen: 0,
+                        html_mark: html_m,
+                        text_mark: text_m,
+                        need_html_body: parent_f.need_html_body,
+                        need_text_body: parent_f.need_text_body,
+                        closed: false,
+                        is_encoded_msg: false,
+                        parent_source: 0,
+                        parent_base: 0,
+                        resume_delim: .None,
+                    })
+                    let mp_frame_idx = frames.len() - 1
+                    let first_d = seek_next_delimiter(frames, base, src, body_start)
+                    let chosen_d: Option<Delimiter> = match first_d {
+                        .Some(d) if d.frame_idx == mp_frame_idx && !d.is_close => .Some(d),
+                        .Some(d) if d.frame_idx == mp_frame_idx => {
+                            // Close delimiter first: try mid-line open before it
+                            let bb: [u8] = bnd
+                            if delimiter_mid_line(src, body_start, d.line, mp_frame_idx, bb) is .Some(md) {
+                                if !md.is_close { .Some(md) } else { .Some(d) }
+                            } else {
+                                .Some(d)
+                            }
+                        }
+                        other => {
+                            let lim = if other is .Some(od) { od.line } else { src.len() }
+                            let bb: [u8] = bnd
+                            if delimiter_mid_line(src, body_start, lim, mp_frame_idx, bb) is .Some(md) {
+                                .Some(md)
+                            } else {
+                                // No delimiter for this boundary anywhere -> degrade to broken text leaf
+                                if !frames.is_empty() { frames.truncate(frames.len() - 1) }
+                                effective_class = MimeClass { is_multipart: false, is_inline_default: false, is_text: true, mime_type: .TextOther }
+                                pre_seek = other
+                                has_pre_seek = true
+                                .None
+                            }
+                        }
+                    }
+                    if chosen_d is .Some(d) {
+                        parts[part_id].kind = .Multipart
+                        parts[part_id].role = .Container
+                        if d.fallback {
+                            parts[part_id].flags = parts[part_id].flags.with_flag(FLAG_FALLBACK_DELIMITER)
+                        }
+                        if d.is_close {
+                            parts[part_id].flags = parts[part_id].flags.with_flag(FLAG_MISSING_DELIMITER)
+                            parts[part_id].offset_end = delimiter_content_end(src, d.line, body_start)
+                        }
+                        handled_container = true
+                        at_source_end = true
+                        let cur_delim: Option<Delimiter> = .Some(d)
+                        while cur_delim is .Some(cd) {
+                            unwind_frames(mut frames, cd.frame_idx + 1, src, .Some(cd), mut parts, mut messages)
+                            if !cd.is_close {
+                                offset = cd.next
+                                at_source_end = false
+                                break
+                            }
+                            if cd.frame_idx < frames.len() { frames[cd.frame_idx].closed = true }
+                            unwind_frames(mut frames, cd.frame_idx, src, .Some(cd), mut parts, mut messages)
+                            cur_delim = seek_next_delimiter(frames, base, src, cd.next)
+                        }
+                    }
+                }
+            } else {
+                effective_class = MimeClass { is_multipart: false, is_inline_default: false, is_text: true, mime_type: .TextOther }
+            }
+        }
+
+        if handled_container {
+            continue
+        }
+
+        // 2. Unencoded nested message/rfc822 or message/global
+        if effective_class.mime_type is .Message && block.encoding is .None && known_delim is .None {
+            if frames.len() >= conf.max_depth {
+                parts[part_id].flags = parts[part_id].flags.with_flag(FLAG_LIMIT_REACHED)
+            } else {
+                let is_inl = (disp is .Inline) || ((disp is .None) && (parent_mime is .MultipartRelated) && frames[top_idx].parts_seen > 1)
+                let nested_id = messages.len()
+                messages.push(MessageEntry {
+                    id: nested_id,
+                    root_part: 0,
+                    has_root: false,
+                    container_part: .Some(part_id),
+                    source_index,
+                    text_body: [],
+                    html_body: [],
+                    attachments: [],
+                    inline_attachments: [],
+                })
+                parts[part_id].kind = .Message { nested_index: nested_id }
+                parts[part_id].role = .Attachment
+                parts[part_id].is_attachment = true
+                parts[part_id].is_inline = is_inl
+                if cur_msg_id < messages.len() {
+                    if is_inl {
+                        messages[cur_msg_id].inline_attachments.push(part_id)
+                    } else {
+                        messages[cur_msg_id].attachments.push(part_id)
+                    }
+                }
+                frames.push(ParseFrame {
+                    is_multipart: false,
+                    part_id,
+                    message_id: nested_id,
+                    mime_type: .Message,
+                    boundary: "",
+                    in_alternative: false,
+                    parts_seen: 0,
+                    html_mark: 0,
+                    text_mark: 0,
+                    need_html_body: true,
+                    need_text_body: true,
+                    closed: false,
+                    is_encoded_msg: false,
+                    parent_source: 0,
+                    parent_base: 0,
+                    resume_delim: .None,
+                })
+                offset = body_start
+                continue
+            }
+        }
+
+        // 3. Leaf part (or transfer-encoded nested message/rfc822)
+        let leaf_delim: Option<Delimiter> = if has_pre_seek {
+            pre_seek
+        } else {
+            let found = seek_next_delimiter(frames, base, src, body_start)
+            // Check mid-line fallback for innermost multipart if no line-start delimiter found for it
+            let cur_top = frames.len() - 1
+            if frames[cur_top].is_multipart && !frames[cur_top].boundary.is_empty() {
+                let needs_fallback = match found {
+                    .Some(d) => d.frame_idx != cur_top,
+                    .None => true,
+                }
+                if needs_fallback {
+                    let lim = if found is .Some(fd) { fd.line } else { src.len() }
+                    let bb: [u8] = frames[cur_top].boundary
+                    if delimiter_mid_line(src, body_start, lim, cur_top, bb) is .Some(md) {
+                        .Some(md)
+                    } else {
+                        found
+                    }
+                } else {
+                    found
+                }
+            } else {
+                found
+            }
+        }
+
+        let cur_top = frames.len() - 1
+        let leaf_flags = parts[part_id].flags
+        if frames[cur_top].is_multipart {
+            let matched_inner = if leaf_delim is .Some(d) { d.frame_idx == cur_top } else { false }
+            if !matched_inner {
+                leaf_flags = leaf_flags.with_flag(FLAG_MISSING_DELIMITER)
+            }
+        }
+        if leaf_delim is .Some(d) {
+            if d.fallback {
+                leaf_flags = leaf_flags.with_flag(FLAG_FALLBACK_DELIMITER)
+            }
+        }
+
+        let body_end = if leaf_delim is .Some(d) {
+            let floor = if d.frame_idx + 1 < frames.len() { 0 } else { body_start }
+            delimiter_content_end(src, d.line, floor)
+        } else {
+            src.len()
+        }
+        let clamped_body_start = if body_start <= body_end { body_start } else { body_end }
+        parts[part_id].offset_body = clamped_body_start
+        parts[part_id].offset_end = body_end
+        parts[part_id].flags = leaf_flags
+
+        // Transfer-encoded nested message/rfc822
+        if effective_class.mime_type is .Message {
+            let is_inl = (disp is .Inline) || ((disp is .None) && (parent_mime is .MultipartRelated) && frames[cur_top].parts_seen > 1)
+            parts[part_id].role = .Attachment
+            parts[part_id].is_attachment = true
+            parts[part_id].is_inline = is_inl
+            if cur_msg_id < messages.len() {
+                if is_inl {
+                    messages[cur_msg_id].inline_attachments.push(part_id)
+                } else {
+                    messages[cur_msg_id].attachments.push(part_id)
+                }
+            }
+            if !(block.encoding is .None) {
+                if encoded_depth >= conf.max_encoded_nesting {
+                    parts[part_id].flags = parts[part_id].flags.with_flag(FLAG_NESTING_LIMIT)
+                    parts[part_id].kind = .Binary
+                } else if frames.len() >= conf.max_depth {
+                    parts[part_id].flags = parts[part_id].flags.with_flag(FLAG_LIMIT_REACHED)
+                    parts[part_id].kind = .Binary
+                } else {
+                    let raw_body = src[clamped_body_start..body_end]
+                    let decoded_body = block.encoding.decode(raw_body)
+                    decoded_sources.push(move decoded_body)
+                    let new_src_idx = decoded_sources.len()
+                    let nested_id = messages.len()
+                    messages.push(MessageEntry {
+                        id: nested_id,
+                        root_part: 0,
+                        has_root: false,
+                        container_part: .Some(part_id),
+                        source_index: new_src_idx,
+                        text_body: [],
+                        html_body: [],
+                        attachments: [],
+                        inline_attachments: [],
+                    })
+                    parts[part_id].kind = .Message { nested_index: nested_id }
+                    frames.push(ParseFrame {
+                        is_multipart: false,
+                        part_id,
+                        message_id: nested_id,
+                        mime_type: .Message,
+                        boundary: "",
+                        in_alternative: false,
+                        parts_seen: 0,
+                        html_mark: 0,
+                        text_mark: 0,
+                        need_html_body: true,
+                        need_text_body: true,
+                        closed: false,
+                        is_encoded_msg: true,
+                        parent_source: source_index,
+                        parent_base: base,
+                        resume_delim: leaf_delim,
+                    })
+                    base = frames.len() - 1
+                    source_index = new_src_idx
+                    encoded_depth += 1
+                    offset = 0
+                    continue
+                }
+            } else {
+                parts[part_id].kind = .Binary
+            }
+        } else {
+            // Regular leaf part classification
+            let (kind, role, is_inl, in_t, in_h, is_att) = classify_leaf_part(
+                mut frames[cur_top],
+                mut messages[cur_msg_id],
+                part_id,
+                effective_class,
+                disp,
+                has_name,
+            )
+            parts[part_id].kind = kind
+            parts[part_id].role = role
+            parts[part_id].is_inline = is_inl
+            parts[part_id].in_text_body = in_t
+            parts[part_id].in_html_body = in_h
+            parts[part_id].is_attachment = is_att
+        }
+
+        // Advance past leaf delimiter
+        at_source_end = true
+        let cur_delim = leaf_delim
+        while cur_delim is .Some(d) {
+            unwind_frames(mut frames, d.frame_idx + 1, src, .Some(d), mut parts, mut messages)
+            if !d.is_close {
+                offset = d.next
+                at_source_end = false
+                break
+            }
+            if d.frame_idx < frames.len() { frames[d.frame_idx].closed = true }
+            unwind_frames(mut frames, d.frame_idx, src, .Some(d), mut parts, mut messages)
+            cur_delim = seek_next_delimiter(frames, base, src, d.next)
+        }
+    }
+
+    // Unwind any remaining open frames across encoded sources and root source
+    while !frames.is_empty() {
+        let cur_src = get_source_bytes(raw, decoded_sources, source_index)
+        if source_index == 0 {
+            unwind_frames(mut frames, 0, cur_src, .None, mut parts, mut messages)
+            break
+        }
+        unwind_frames(mut frames, base + 1, cur_src, .None, mut parts, mut messages)
+        let popped_end = try frames.pop()
+        if popped_end is .Ok(ef) {
+            let mid = ef.message_id
+            if mid < messages.len() && messages[mid].has_root {
+                let rpid = messages[mid].root_part
+                if rpid < parts.len() { parts[rpid].offset_end = cur_src.len() }
+            }
+            source_index = ef.parent_source
+            base = ef.parent_base
+        } else {
+            break
+        }
+    }
+
+    if messages.is_empty() || !messages[0].has_root {
+        return .None
+    }
+    .Some(Message {
+        raw,
+        decoded_sources,
+        parts,
+        messages,
+        active_message: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MessageParser entry points & top-level convenience functions
+// ---------------------------------------------------------------------------
+
+/// Parses a complete RFC 5322 / MIME message from bytes.
+/// Returns `.None` if the input contains neither headers nor a blank line.
+pub fn MessageParser.parse(p: MessageParser, raw: [u8]) -> Option<Message> {
+    run_parser(p, raw, false)
+}
+
+/// Parses a complete RFC 5322 / MIME message from a `str`.
+pub fn MessageParser.parse_str(p: MessageParser, raw: str) -> Option<Message> {
+    let b: [u8] = raw
+    run_parser(p, b, false)
+}
+
+/// Parses only the root header block (skipping MIME body traversal), ideal for routing/DKIM.
+pub fn MessageParser.parse_headers(p: MessageParser, raw: [u8]) -> Option<Message> {
+    run_parser(p, raw, true)
+}
+
+/// Convenience: parses a message with default [[MessageParser]] settings.
+pub fn parse(raw: [u8]) -> Option<Message> {
+    MessageParser.new().parse(raw)
+}
+
+/// Convenience: parses a message `str` with default [[MessageParser]] settings.
+pub fn parse_str(raw: str) -> Option<Message> {
+    MessageParser.new().parse_str(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Message query API (headers, bodies, attachments, inline attachments, MIME tree)
+// ---------------------------------------------------------------------------
+
+priv fn active_entry(msg: Message) -> view MessageEntry {
+    let idx = if msg.active_message < msg.messages.len() { msg.active_message } else { 0 }
+    msg.messages[idx]
+}
+
+priv fn active_root_id(msg: Message) -> u64 {
+    active_entry(msg).root_part
+}
+
+/// Returns the raw input bytes of the root message.
+pub fn Message.raw_bytes(msg: Message) -> [u8] {
+    msg.raw.view_of()
+}
+
+/// Returns the total number of MIME parts across the entire parsed message tree.
+pub fn Message.part_count(msg: Message) -> u64 {
+    msg.parts.len()
+}
+
+/// Returns the number of messages (1 root + any parsed nested `message/rfc822` messages).
+pub fn Message.message_count(msg: Message) -> u64 {
+    msg.messages.len()
+}
+
+/// Borrows the root [[MessagePart]] of the active message.
+pub fn Message.root_part(msg: Message) -> view MessagePart {
+    msg.parts[active_root_id(msg)]
+}
+
+/// Borrows a MIME part by `part_id`.
+pub fn Message.part(msg: Message, part_id: u64) -> Option<view MessagePart> {
+    msg.parts.get_view(part_id)
+}
+
+/// Finds the first multipart container whose boundary matches `boundary`.
+pub fn Message.part_by_boundary(msg: Message, boundary: str) -> Option<view MessagePart> {
+    for i in 0..msg.parts.len() {
+        if msg.parts[i].boundary is .Some(b) {
+            if b == boundary {
+                return msg.parts.get_view(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Borrows the header fields of the active message's root part.
+pub fn Message.headers(msg: Message) -> [Header] {
+    msg.parts[active_root_id(msg)].headers.view_of()
+}
+
+/// Looks up the last header matching `name` (ASCII case-insensitive) on the active message.
+pub fn Message.header(msg: Message, name: str) -> Option<Header> {
+    let found: Option<Header> = .None
+    for h in msg.headers() {
+        if str_eq_ignore_case(h.raw_name, name) {
+            found = .Some(h.clone())
+        }
+    }
+    found
+}
+
+/// Looks up the last header matching a typed [[HeaderName]] on the active message.
+pub fn Message.header_by_name(msg: Message, name: HeaderName) -> Option<Header> {
+    let found: Option<Header> = .None
+    for h in msg.headers() {
+        if h.name == name {
+            found = .Some(h.clone())
+        }
+    }
+    found
+}
+
+/// Returns all headers matching `name` (ASCII case-insensitive) in document order.
+pub fn Message.headers_named(msg: Message, name: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for h in msg.headers() {
+        if str_eq_ignore_case(h.raw_name, name) {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+pub fn Message.subject(msg: Message) -> Option<str> {
+    let h = msg.header_by_name(.Subject)?
+    h.value.as_text()
+}
+
+pub fn Message.thread_name(msg: Message) -> Option<str> {
+    let subj = msg.subject()?
+    .Some(thread_name(subj))
+}
+
+pub fn Message.comments(msg: Message) -> Option<str> {
+    let h = msg.header_by_name(.Comments)?
+    h.value.as_text()
+}
+
+pub fn Message.mime_version(msg: Message) -> Option<str> {
+    let h = msg.header_by_name(.MimeVersion)?
+    h.value.as_text()
+}
+
+pub fn Message.from(msg: Message) -> Option<AddressList> {
+    let h = msg.header_by_name(.From)?
+    h.value.as_address()
+}
+
+pub fn Message.to(msg: Message) -> Option<AddressList> {
+    let h = msg.header_by_name(.To)?
+    h.value.as_address()
+}
+
+pub fn Message.cc(msg: Message) -> Option<AddressList> {
+    let h = msg.header_by_name(.Cc)?
+    h.value.as_address()
+}
+
+pub fn Message.bcc(msg: Message) -> Option<AddressList> {
+    let h = msg.header_by_name(.Bcc)?
+    h.value.as_address()
+}
+
+pub fn Message.reply_to(msg: Message) -> Option<AddressList> {
+    let h = msg.header_by_name(.ReplyTo)?
+    h.value.as_address()
+}
+
+pub fn Message.sender(msg: Message) -> Option<AddressList> {
+    let h = msg.header_by_name(.Sender)?
+    h.value.as_address()
+}
+
+pub fn Message.date(msg: Message) -> Option<DateTime> {
+    let h = msg.header_by_name(.Date)?
+    h.value.as_datetime()
+}
+
+pub fn Message.resent_date(msg: Message) -> Option<DateTime> {
+    let h = msg.header_by_name(.ResentDate)?
+    h.value.as_datetime()
+}
+
+pub fn Message.message_id(msg: Message) -> Option<str> {
+    let h = msg.header_by_name(.MessageId)?
+    h.value.as_text()
+}
+
+pub fn Message.in_reply_to(msg: Message) -> Vec<str> {
+    if msg.header_by_name(.InReplyTo) is .Some(h) {
+        h.value.as_text_list() ?? []
+    } else {
+        []
+    }
+}
+
+pub fn Message.references(msg: Message) -> Vec<str> {
+    if msg.header_by_name(.References) is .Some(h) {
+        h.value.as_text_list() ?? []
+    } else {
+        []
+    }
+}
+
+pub fn Message.return_path(msg: Message) -> Vec<str> {
+    if msg.header_by_name(.ReturnPath) is .Some(h) {
+        h.value.as_text_list() ?? []
+    } else {
+        []
+    }
+}
+
+/// Returns the last address of `Return-Path`, or else the first address of `From`.
+pub fn Message.return_address(msg: Message) -> Option<str> {
+    let rp = msg.return_path()
+    if !rp.is_empty() {
+        return .Some(rp[rp.len() - 1].clone())
+    }
+    if msg.from() is .Some(fr) {
+        if fr.first() is .Some(mb) {
+            return mb.address
+        }
+    }
+    .None
+}
+
+pub fn Message.keywords(msg: Message) -> Vec<str> {
+    if msg.header_by_name(.Keywords) is .Some(h) {
+        h.value.as_text_list() ?? []
+    } else {
+        []
+    }
+}
+
+pub fn Message.content_type(msg: Message) -> Option<ContentType> {
+    msg.parts[active_root_id(msg)].content_type.clone()
+}
+
+pub fn Message.content_disposition(msg: Message) -> Option<ContentType> {
+    msg.parts[active_root_id(msg)].content_disposition.clone()
+}
+
+pub fn Message.content_id(msg: Message) -> Option<str> {
+    msg.parts[active_root_id(msg)].content_id()
+}
+
+/// Returns the oldest hop (last `Received` header in document order).
+pub fn Message.received(msg: Message) -> Option<Received> {
+    let h = msg.header_by_name(.Received)?
+    h.value.as_received()
+}
+
+/// Returns every `Received` header in document order (newest hop first).
+pub fn Message.all_received(msg: Message) -> Vec<Received> {
+    let out: Vec<Received> = []
+    for h in msg.headers() {
+        if h.name is .Received {
+            if h.value.as_received() is .Some(r) {
+                out.push(move r)
+            }
+        }
+    }
+    out
+}
+
+/// Returns every parsed `Authentication-Results` header in document order.
+pub fn Message.authentication_results(msg: Message) -> Vec<AuthResults> {
+    let out: Vec<AuthResults> = []
+    for h in msg.headers() {
+        if h.name is .AuthenticationResults {
+            if h.value.as_auth_results() is .Some(ar) {
+                out.push(move ar)
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Lazy part decoding
+// ---------------------------------------------------------------------------
+
+/// Borrows the raw (un-decoded) body byte slice of `part_id`.
+pub fn Message.part_raw_body(msg: Message, part_id: u64) -> [u8] {
+    if part_id >= msg.parts.len() {
+        return msg.raw.view_of()[0..0]
+    }
+    let p = msg.parts[part_id]
+    let src = get_source_bytes(msg.raw, msg.decoded_sources, p.source_index)
+    let s = if p.offset_body <= src.len() { p.offset_body } else { src.len() }
+    let e = if p.offset_end <= src.len() { p.offset_end } else { src.len() }
+    if s <= e { src[s..e] } else { src[0..0] }
+}
+
+/// Transfer-decodes the body of `part_id` and reports any [[DecodeProblems]].
+pub fn Message.part_decoded_checked(msg: Message, part_id: u64) -> (Vec<u8>, DecodeProblems) {
+    if part_id >= msg.parts.len() {
+        return ([], DecodeProblems.empty())
+    }
+    let p = msg.parts[part_id]
+    let raw_body = msg.part_raw_body(part_id)
+    let problems = DecodeProblems.empty()
+    if p.unknown_encoding {
+        problems = problems.with_problem(PROBLEM_UNKNOWN_TRANSFER_ENCODING)
+    }
+    let (decoded, bad_te) = p.encoding.decode_checked(raw_body)
+    if bad_te {
+        problems = problems.with_problem(PROBLEM_MALFORMED_TRANSFER_ENCODING)
+    }
+    (decoded, problems)
+}
+
+/// Transfer-decodes the body of `part_id` into raw bytes.
+pub fn Message.part_decoded(msg: Message, part_id: u64) -> Vec<u8> {
+    let (decoded, _) = msg.part_decoded_checked(part_id)
+    decoded
+}
+
+/// Returns the transfer-decoded byte length of `part_id`.
+pub fn Message.part_decoded_len(msg: Message, part_id: u64) -> u64 {
+    msg.part_decoded(part_id).len()
+}
+
+/// Decodes a text or HTML part's body (transfer encoding + charset conversion) with [[DecodeProblems]].
+pub fn Message.part_text_checked(msg: Message, part_id: u64) -> Option<(str, DecodeProblems)> {
+    if part_id >= msg.parts.len() { return .None }
+    let p = msg.parts[part_id]
+    if !p.is_text() { return .None }
+    let (decoded, problems) = msg.part_decoded_checked(part_id)
+    let cs = if p.charset_label() is .Some(label) {
+        if Charset.from_label_str(label) is .Some(known_cs) {
+            known_cs
+        } else {
+            problems = problems.with_problem(PROBLEM_UNKNOWN_CHARSET)
+            Charset.Utf8
+        }
+    } else {
+        Charset.Utf8
+    }
+    let (text, bad_cs) = cs.decode_checked(decoded.view_of())
+    if bad_cs {
+        problems = problems.with_problem(PROBLEM_MALFORMED_CHARSET)
+    }
+    .Some((text, problems))
+}
+
+/// Decodes a text or HTML part's body (transfer encoding + charset conversion) to UTF-8.
+pub fn Message.part_text(msg: Message, part_id: u64) -> Option<str> {
+    let (text, _) = msg.part_text_checked(part_id)?
+    .Some(text)
+}
+
+// ---------------------------------------------------------------------------
+// High-level body & attachment extraction
+// ---------------------------------------------------------------------------
+
+pub fn Message.text_body_parts(msg: Message) -> [u64] {
+    active_entry(msg).text_body.view_of()
+}
+
+pub fn Message.html_body_parts(msg: Message) -> [u64] {
+    active_entry(msg).html_body.view_of()
+}
+
+pub fn Message.text_body_count(msg: Message) -> u64 {
+    active_entry(msg).text_body.len()
+}
+
+pub fn Message.html_body_count(msg: Message) -> u64 {
+    active_entry(msg).html_body.len()
+}
+
+/// Returns the plain-text body at `index`, automatically converting HTML to text when needed.
+pub fn Message.body_text_at(msg: Message, index: u64) -> Option<str> {
+    let ids = msg.text_body_parts()
+    if index >= ids.len() { return .None }
+    let pid = ids[index]
+    let text = msg.part_text(pid)?
+    if msg.parts[pid].kind is .Html {
+        .Some(html_to_text(text))
+    } else {
+        .Some(text)
+    }
+}
+
+/// Returns the primary plain-text body of the message (index 0, with HTML-to-text fallback).
+pub fn Message.body_text(msg: Message) -> Option<str> {
+    msg.body_text_at(0)
+}
+
+/// Returns the HTML body at `index`, automatically wrapping plain text as HTML when needed.
+pub fn Message.body_html_at(msg: Message, index: u64) -> Option<str> {
+    let ids = msg.html_body_parts()
+    if index >= ids.len() { return .None }
+    let pid = ids[index]
+    let text = msg.part_text(pid)?
+    if msg.parts[pid].kind is .Html {
+        .Some(text)
+    } else {
+        .Some(text_to_html(text))
+    }
+}
+
+/// Returns the primary HTML body of the message (index 0, with text-to-HTML fallback).
+pub fn Message.body_html(msg: Message) -> Option<str> {
+    msg.body_html_at(0)
+}
+
+/// Returns all non-inline attachment parts of the active message.
+pub fn Message.attachments(msg: Message) -> Vec<MessagePart> {
+    let out: Vec<MessagePart> = []
+    for pid in active_entry(msg).attachments {
+        if pid < msg.parts.len() {
+            out.push(msg.parts[pid].clone())
+        }
+    }
+    out
+}
+
+/// Returns all inline attachment parts (e.g. `multipart/related` CID images, `Content-Disposition: inline`).
+pub fn Message.inline_attachments(msg: Message) -> Vec<MessagePart> {
+    let out: Vec<MessagePart> = []
+    for pid in active_entry(msg).inline_attachments {
+        if pid < msg.parts.len() {
+            out.push(msg.parts[pid].clone())
+        }
+    }
+    out
+}
+
+/// Returns all attachment parts (both regular and inline) of the active message.
+pub fn Message.all_attachments(msg: Message) -> Vec<MessagePart> {
+    let out = msg.attachments()
+    let inl = msg.inline_attachments()
+    for p in move inl {
+        out.push(move p)
+    }
+    out
+}
+
+pub fn Message.attachment_count(msg: Message) -> u64 {
+    active_entry(msg).attachments.len()
+}
+
+pub fn Message.inline_attachment_count(msg: Message) -> u64 {
+    active_entry(msg).inline_attachments.len()
+}
+
+/// True when the active message has at least one non-inline attachment.
+pub fn Message.has_attachments(msg: Message) -> bool {
+    !active_entry(msg).attachments.is_empty()
+}
+
+/// Opens a nested `message/rfc822` or `message/global` part as a [[Message]] supporting the
+/// exact same header/body/attachment API.
+pub fn Message.nested_message(msg: Message, part_id: u64) -> Option<Message> {
+    if part_id >= msg.parts.len() { return .None }
+    match msg.parts[part_id].kind {
+        .Message { nested_index } => {
+            if nested_index < msg.messages.len() && msg.messages[nested_index].has_root {
+                .Some(Message { active_message: nested_index, ..msg.clone() })
+            } else {
+                .None
+            }
+        }
+        _ => .None,
+    }
+}

@@ -1,0 +1,338 @@
+/// Tests for RFC 5322 headers: addresses/groups, RFC 2231/5987 params, dates, IDs, Received, Auth-Results.
+namespace mail_parser
+
+priv fn hdr_bytes(s: str) -> [u8] {
+    s
+}
+
+priv fn join_str(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+@derive(Eq, Show)
+priv struct MissingHdr {
+    label: str
+}
+
+priv fn expect_hdr<T>(move opt: Option<T>, label: str) -> T fails { MissingHdr } {
+    match move opt {
+        .Some(v) => v,
+        .None => fail MissingHdr { label: label.clone() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5322 Addresses & Groups
+// ---------------------------------------------------------------------------
+
+test "addresses display names comments quotes and groups" {
+    // Upstream README From header: display name + trailing comment
+    let from = parse_address_list(hdr_bytes(" Art Vandelay <art@vandelay.com> (Vandelay Industries)"))
+    assert from.len() == 1
+    let sender = expect_hdr(move from.first(), "sender")?
+    assert sender.name == .Some("Art Vandelay (Vandelay Industries)")
+    assert sender.address == .Some("art@vandelay.com")
+
+    // Upstream README To header: two groups, folded line, RFC 2047 display name
+    let to_raw = join_str([
+        " \"Colleagues\": \"James Smythe\" <james@vandelay.com>; Friends:\r\n",
+        "    jane@example.com, =?UTF-8?Q?John_Sm=C3=AEth?= <john@example.com>;",
+    ])
+    let to = parse_address_list(hdr_bytes(to_raw))
+    assert to.has_groups()
+    assert to.len() == 2
+
+    let flat = to.mailboxes()
+    assert flat.len() == 3
+    assert flat[0].address == .Some("james@vandelay.com")
+    assert flat[1].address == .Some("jane@example.com")
+    assert flat[2].address == .Some("john@example.com")
+
+    assert to.items[1] is .Group(_)
+    if to.items[1] is .Group(friends) {
+        assert friends.name == .Some("Friends")
+        assert friends.mailboxes.len() == 2
+        assert friends.mailboxes[1].name == .Some("John Smîth")
+    }
+}
+
+test "addresses escaped quotes nested comments and empty group" {
+    let raw = join_str([
+        "\"Giant; \\\"Big\\\" Box\" <sysservices@example.net>, ",
+        "Undisclosed recipients:;, ",
+        "=?UTF-8?Q?Jo=C3=A3o_Concei=C3=A7=C3=A3o?= ((outer) inner) <joao@empresa.com.br>",
+    ])
+    let list = parse_address_list(hdr_bytes(raw))
+    assert list.len() == 3
+    assert list.has_groups()
+
+    if list.items[0] is .Mailbox(m0) {
+        assert m0.name == .Some("Giant; \"Big\" Box")
+        assert m0.address == .Some("sysservices@example.net")
+    } else {
+        assert false
+    }
+
+    if list.items[1] is .Group(g1) {
+        assert g1.name == .Some("Undisclosed recipients")
+        assert g1.mailboxes.is_empty()
+    } else {
+        assert false
+    }
+
+    if list.items[2] is .Mailbox(m2) {
+        assert m2.name == .Some("João Conceição ((outer) inner)")
+        assert m2.address == .Some("joao@empresa.com.br")
+    } else {
+        assert false
+    }
+}
+
+test "addresses issue 98 document order preservation" {
+    // Mixed mailbox -> group -> mailbox preserves document order
+    let raw = "x@y.com, group: a@b.c;, z@w.com"
+    let list = parse_address_list(hdr_bytes(raw))
+    assert list.len() == 3
+    assert list.has_groups()
+    assert list.items[0] is .Mailbox(_)
+    assert list.items[1] is .Group(_)
+    assert list.items[2] is .Mailbox(_)
+
+    // Adjacent groups stay distinct in order
+    let adj = parse_address_list(hdr_bytes("one: a@b.c; two: d@e.f;"))
+    assert adj.len() == 2
+    if adj.items[0] is .Group(g0) {
+        assert g0.name == .Some("one")
+        assert g0.mailboxes.len() == 1
+        assert g0.mailboxes[0].address == .Some("a@b.c")
+    } else {
+        assert false
+    }
+    if adj.items[1] is .Group(g1) {
+        assert g1.name == .Some("two")
+        assert g1.mailboxes.len() == 1
+        assert g1.mailboxes[0].address == .Some("d@e.f")
+    } else {
+        assert false
+    }
+}
+
+test "rfc5233 address parts and subaddressing" {
+    assert parse_address_local_part("alice+billing@example.com") == .Some("alice+billing")
+    assert parse_address_domain("alice+billing@example.com") == .Some("example.com")
+    assert parse_address_user_part("alice+billing@example.com") == .Some("alice")
+    assert parse_address_detail_part("alice+billing@example.com") == .Some("billing")
+    assert parse_address_detail_part("alice@example.com") == .None
+    assert parse_address_domain("invalid-no-at") == .None
+}
+
+// ---------------------------------------------------------------------------
+// Content-Type / Content-Disposition + RFC 2231 / RFC 5987
+// ---------------------------------------------------------------------------
+
+test "content type rfc2231 out of order continuations and charset" {
+    let raw = join_str([
+        " image/gif; name*1=\"about \"; name*0=\"Book \";\r\n",
+        "              name*2*=utf-8''%e2%98%95 tables.gif",
+    ])
+    let ct = expect_hdr(move parse_content_type(hdr_bytes(raw)), "ct")?
+    assert ct.ctype == "image"
+    assert ct.subtype == .Some("gif")
+    assert ct.mime_type() == "image/gif"
+    assert ct.name() == .Some("Book about ☕ tables.gif")
+}
+
+test "content disposition rfc5987 pt-br filename and split utf8" {
+    // Direct RFC 5987 extended parameter with language tag
+    let cd1 = expect_hdr(
+        move parse_content_type(hdr_bytes(" attachment; filename*=UTF-8'pt-br'relat%C3%B3rio%20final.pdf")),
+        "cd1",
+    )?
+    assert cd1.ctype == "attachment"
+    assert cd1.filename() == .Some("relatório final.pdf")
+
+    // Split multi-byte UTF-8 ("ç" = %C3%A7) across continuation *0* and *1*
+    let cd2 = expect_hdr(
+        move parse_content_type(hdr_bytes(" attachment; filename*0*=utf-8''nota_servi%C3; filename*1*=%A7o.xml")),
+        "cd2",
+    )?
+    assert cd2.filename() == .Some("nota_serviço.xml")
+
+    // RFC 2047 encoded-word inside quoted filename parameter (non-standard but common in real mail)
+    let cd3 = expect_hdr(
+        move parse_content_type(hdr_bytes(" attachment; filename=\"=?UTF-8?Q?fatura_a=C3=A7=C3=A3o.pdf?=\"")),
+        "cd3",
+    )?
+    assert cd3.filename() == .Some("fatura ação.pdf")
+
+    // Unquoted boundary containing quotes (issue #175)
+    let ct4 = expect_hdr(move parse_content_type(hdr_bytes(" multipart/mixed; boundary=<\"\">")), "ct4")?
+    assert ct4.boundary() == .Some("<\"\">")
+}
+
+// ---------------------------------------------------------------------------
+// Dates (RFC 5322, legacy, BRT/UTC/GMT, RFC 3339)
+// ---------------------------------------------------------------------------
+
+test "date rfc5322 standard and roundtrip" {
+    let dt = expect_hdr(move DateTime.parse_rfc822("Sat, 20 Nov 2021 14:22:01 -0800"), "dt")?
+    assert dt.year == 2021u16
+    assert dt.month == 11u8
+    assert dt.day == 20u8
+    assert dt.hour == 14u8
+    assert dt.minute == 22u8
+    assert dt.second == 1u8
+    assert dt.tz_before_gmt
+    assert dt.tz_hour == 8u8
+    assert dt.tz_minute == 0u8
+    assert dt.to_rfc3339() == "2021-11-20T14:22:01-08:00"
+    assert dt.to_rfc822() == "Sat, 20 Nov 2021 14:22:01 -0800"
+    assert dt.to_timestamp() == 1637446921i64
+
+    // Roundtrip via from_timestamp -> UTC -> back to -0800 (-28800 s)
+    let utc = DateTime.from_timestamp(dt.to_timestamp())
+    assert utc.to_rfc3339() == "2021-11-20T22:22:01Z"
+    assert utc.to_timezone(-8i64 * 3600i64) == dt
+}
+
+test "date named timezones brt utc gmt and numeric -0300" {
+    let d_brt = expect_hdr(move DateTime.parse_rfc822("Tue, 29 Dec 2026 18:30:00 BRT"), "brt")?
+    assert d_brt.to_rfc3339() == "2026-12-29T18:30:00-03:00"
+
+    let d_brst = expect_hdr(move DateTime.parse_rfc822("Fri, 15 Jan 2016 10:00:00 BRST"), "brst")?
+    assert d_brst.to_rfc3339() == "2016-01-15T10:00:00-02:00"
+
+    let d_num = expect_hdr(move DateTime.parse_rfc822("Tue, 29 Dec 2026 18:30:00 -0300 (BRT)"), "num")?
+    assert d_num.to_rfc3339() == "2026-12-29T18:30:00-03:00"
+    assert d_num.to_timestamp() == d_brt.to_timestamp()
+
+    let d_utc = expect_hdr(move DateTime.parse_rfc822("Mon, 1 Jan 2024 00:00:00 UTC"), "utc")?
+    assert d_utc.to_rfc3339() == "2024-01-01T00:00:00Z"
+
+    let d_gmt = expect_hdr(move DateTime.parse_rfc822("Mon, 01 Jan 2024 00:00:00 GMT"), "gmt")?
+    assert d_gmt.to_timestamp() == d_utc.to_timestamp()
+}
+
+test "date legacy formats 2-digit years ctime and pre-1970" {
+    // 2-digit year 97 -> 1997, missing seconds, comment
+    let d97 = expect_hdr(move DateTime.parse_rfc822("Fri, 21 Nov 97 09:55 -0600 (CST)"), "d97")?
+    assert d97.year == 1997u16
+    assert d97.month == 11u8
+    assert d97.day == 21u8
+    assert d97.hour == 9u8
+    assert d97.minute == 55u8
+    assert d97.second == 0u8
+    assert d97.to_rfc3339() == "1997-11-21T09:55:00-06:00"
+
+    // 2-digit year 05 -> 2005
+    let d05 = expect_hdr(move DateTime.parse_rfc822("10 Mar 05 12:34:56 EST"), "d05")?
+    assert d05.year == 2005u16
+    assert d05.to_rfc3339() == "2005-03-10T12:34:56-05:00"
+
+    // 3-digit year 126 -> 2026 (old Perl/C tm_year bug)
+    let d126 = expect_hdr(move DateTime.parse_rfc822("29 Dec 126 10:00:00 +0000"), "d126")?
+    assert d126.year == 2026u16
+
+    // Legacy ctime / asctime pre-1970 (negative Unix timestamp)
+    let d69 = expect_hdr(move DateTime.parse_rfc822("Thu Feb 13 23:31:30 1969"), "d69")?
+    assert d69.year == 1969u16
+    assert d69.month == 2u8
+    assert d69.day == 13u8
+    assert d69.to_timestamp() < 0i64
+    let back = DateTime.from_timestamp(d69.to_timestamp())
+    assert back.year == 1969u16 && back.month == 2u8 && back.day == 13u8
+    assert back.hour == 23u8 && back.minute == 31u8 && back.second == 30u8
+
+    // RFC 3339 parsing and invalid date rejection
+    let r3339 = expect_hdr(move DateTime.parse_rfc3339("2026-12-29T18:45:12-03:00"), "r3339")?
+    assert r3339.year == 2026u16 && r3339.tz_before_gmt && r3339.tz_hour == 3u8
+    assert DateTime.parse_rfc3339("2025-02-29T00:00:00Z") == .None
+    assert DateTime.parse_rfc3339("2024-02-29T00:00:00Z") is .Some(_)
+    assert DateTime.parse_rfc3339("not-a-date") == .None
+}
+
+// ---------------------------------------------------------------------------
+// Message-ID, References, Keywords, Thread Name
+// ---------------------------------------------------------------------------
+
+test "message ids references and thread name" {
+    let ids = parse_message_ids(hdr_bytes(" <msg1@example.com> (comment)\r\n <msg2@sub.example.com>"))
+    assert ids == ["msg1@example.com", "msg2@sub.example.com"]
+
+    let kw = parse_comma_list(hdr_bytes(" fiscal, nota fiscal, =?UTF-8?Q?servi=C3=A7o?="))
+    assert kw == ["fiscal", "nota fiscal", "serviço"]
+
+    assert thread_name("Re: [suporte] Res: Enc: Fwd: Nota Fiscal #42 (fwd)") == "Nota Fiscal #42"
+    assert thread_name("RE[3]:   Trimmed Subject  ") == "Trimmed Subject"
+}
+
+// ---------------------------------------------------------------------------
+// Received (RFC 5321) & Authentication-Results (RFC 8601)
+// ---------------------------------------------------------------------------
+
+test "received header parsing ipv4 ipv6 tls and date" {
+    let raw = join_str([
+        " from mail.sender.example (sender.rev.example [203.0.113.10])\r\n",
+        "    by mx.example.com (Postfix) with ESMTPS id 9A8B7C6D\r\n",
+        "    (version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384)\r\n",
+        "    for <alice@example.com>; Tue, 29 Dec 2026 14:00:00 -0300",
+    ])
+    let rec = expect_hdr(move parse_received(hdr_bytes(raw)), "received")?
+    assert rec.from == .Some(.Name("mail.sender.example"))
+    assert rec.from_iprev == .Some("sender.rev.example")
+    assert rec.from_ip == .Some("203.0.113.10")
+    assert rec.by == .Some(.Name("mx.example.com"))
+    assert rec.with == .Some(.Esmtps)
+    assert rec.id == .Some("9A8B7C6D")
+    assert rec.tls_version == .Some(.TlsV1_3)
+    assert rec.tls_cipher == .Some("TLS_AES_256_GCM_SHA384")
+    assert rec.for_addr == .Some("alice@example.com")
+    assert rec.date is .Some(_)
+    if rec.date is .Some(dt) {
+        assert dt.to_rfc3339() == "2026-12-29T14:00:00-03:00"
+    }
+
+    // IPv6 literal with IPv6: prefix
+    let raw_v6 = " from host6.example ([IPv6:2001:db8::1]) by mx2.example with ESMTPSA id abc123; Mon, 1 Jan 2024 12:00:00 +0000"
+    let rec6 = expect_hdr(move parse_received(hdr_bytes(raw_v6)), "received6")?
+    assert rec6.from_ip == .Some("2001:db8::1")
+    assert rec6.with == .Some(.Esmtpsa)
+}
+
+test "authentication results rfc8601" {
+    let raw = join_str([
+        " mx.example.com;\r\n",
+        "    dkim=pass header.i=@banco.example header.s=s2026 header.b=AbCdEf12;\r\n",
+        "    spf=pass (mx.example.com: domain of noreply@banco.example designates 198.51.100.7 as permitted sender) smtp.mailfrom=noreply@banco.example;\r\n",
+        "    dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=banco.example;\r\n",
+        "    arc=pass",
+    ])
+    let ar = expect_hdr(move parse_authentication_results(hdr_bytes(raw)), "ar")?
+    assert ar.authserv_id == "mx.example.com"
+    assert ar.results.len() == 4
+
+    let dkim = expect_hdr(move ar.result_for("dkim"), "dkim")?
+    assert dkim.result == "pass"
+    assert dkim.prop("header", "i") == .Some("@banco.example")
+    assert dkim.prop("header", "s") == .Some("s2026")
+
+    let spf = expect_hdr(move ar.result_for("spf"), "spf")?
+    assert spf.result == "pass"
+    assert spf.prop("smtp", "mailfrom") == .Some("noreply@banco.example")
+
+    let dmarc = expect_hdr(move ar.result_for("dmarc"), "dmarc")?
+    assert dmarc.result == "pass"
+    assert dmarc.prop("header", "from") == .Some("banco.example")
+
+    let arc = expect_hdr(move ar.result_for("arc"), "arc")?
+    assert arc.result == "pass"
+
+    // "none" auth results
+    let ar_none = expect_hdr(move parse_authentication_results(hdr_bytes(" mx.example.com; none")), "ar_none")?
+    assert ar_none.authserv_id == "mx.example.com"
+    assert ar_none.results.is_empty()
+}

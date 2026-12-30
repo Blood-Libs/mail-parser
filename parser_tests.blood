@@ -1,0 +1,788 @@
+/// End-to-end MIME / multipart / RFC 5322 parser tests, real-world emails, regressions, and DoS/malformed safety.
+namespace mail_parser
+
+@derive(Eq, Show)
+priv struct MissingVal {
+    label: str
+}
+
+priv fn expect_some<T>(move opt: Option<T>, label: str) -> T fails { MissingVal } {
+    match move opt {
+        .Some(v) => v,
+        .None => fail MissingVal { label: label.clone() },
+    }
+}
+
+priv fn cat(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+priv fn u64_to_str(n: u64) -> str {
+    if n == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let v = n
+    while v > 0 {
+        digits.push((v % 10).to_u8() + '0')
+        v /= 10
+    }
+    let out = ""
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        let d = digits[i]
+        if d < 128u8 { std.text.push_byte(mut out, d) }
+    }
+    out
+}
+
+priv fn to_crlf(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\n' && (i == 0 || b[i - 1] != '\r') {
+            out.push("\r\n")
+        } else {
+            let c = b[i]
+            if c < 128u8 {
+                std.text.push_byte(mut out, c)
+            } else {
+                let start = i
+                i += 1
+                while i < b.len() && b[i] >= 128u8 {
+                    i += 1
+                }
+                push_utf8_lossy(mut out, b[start..i])
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn str_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.is_empty() { return true }
+    if nb.len() > hb.len() { return false }
+    let limit = hb.len() - nb.len()
+    let i: u64 = 0
+    while i <= limit {
+        let matched = for j in 0..nb.len() {
+            if hb[i + j] != nb[j] { break false }
+        } else {
+            true
+        }
+        if matched { return true }
+        i += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Upstream README complete multipart + nested message/rfc822 test (LF & CRLF)
+// ---------------------------------------------------------------------------
+
+priv fn check_readme_message(raw: str) fails { MissingVal } {
+    let msg = expect_some(move parse_str(raw), "readme msg")?
+
+    let from_list = expect_some(move msg.from(), "from")?
+    let sender = expect_some(move from_list.first(), "sender")?
+    assert sender.name == .Some("Art Vandelay (Vandelay Industries)")
+    assert sender.address == .Some("art@vandelay.com")
+
+    let to = expect_some(move msg.to(), "to")?
+    let mailboxes = to.mailboxes()
+    assert mailboxes.len() == 3
+    assert mailboxes[0].address == .Some("james@vandelay.com")
+    assert mailboxes[1].address == .Some("jane@example.com")
+    assert mailboxes[2].address == .Some("john@example.com")
+
+    let dt = expect_some(move msg.date(), "date")?
+    assert dt.to_rfc3339() == "2021-11-20T14:22:01-08:00"
+    assert msg.subject() == .Some("Why not both importing AND exporting? ☺")
+
+    let expected_html = cat([
+        "<html><p>I was thinking about quitting the &ldquo;exporting&rdquo; to ",
+        "focus just on the &ldquo;importing&rdquo;,</p><p>but then I thought,",
+        " why not do both? &#x263A;</p></html>",
+    ])
+    let expected_text = cat([
+        "I was thinking about quitting the “exporting” to focus just on the",
+        " “importing”,\nbut then I thought, why not do both? ☺\n",
+    ])
+    assert msg.body_html() == .Some(expected_html)
+    assert msg.body_text() == .Some(expected_text)
+
+    // Nested message/rfc822 attachment
+    let atts = msg.attachments()
+    assert atts.len() == 1
+    assert atts[0].is_message()
+
+    let nested = expect_some(move msg.nested_message(atts[0].id), "nested")?
+    assert nested.subject() == .Some("Exporting my book about coffee tables")
+    assert nested.body_text() == .Some("ℌ𝔢𝔩𝔭 𝔪𝔢 𝔢𝔵𝔭𝔬𝔯𝔱 𝔪𝔶 𝔟𝔬𝔬𝔨 𝔭𝔩𝔢𝔞𝔰𝔢!")
+
+    let nested_atts = nested.attachments()
+    assert nested_atts.len() == 1
+    assert nested_atts[0].attachment_name() == .Some("Book about ☕ tables.gif")
+    let gif_bytes = nested.part_decoded(nested_atts[0].id)
+    assert gif_bytes.len() == 42
+    // GIF89a header
+    assert gif_bytes[0] == 'G' && gif_bytes[1] == 'I' && gif_bytes[2] == 'F'
+    assert gif_bytes[3] == '8' && gif_bytes[4] == '9' && gif_bytes[5] == 'a'
+}
+
+test "upstream readme full multipart and nested rfc822 lf and crlf" {
+    let sample = cat([
+        "From: Art Vandelay <art@vandelay.com> (Vandelay Industries)\n",
+        "To: \"Colleagues\": \"James Smythe\" <james@vandelay.com>; Friends:\n",
+        "    jane@example.com, =?UTF-8?Q?John_Sm=C3=AEth?= <john@example.com>;\n",
+        "Date: Sat, 20 Nov 2021 14:22:01 -0800\n",
+        "Subject: Why not both importing AND exporting? =?utf-8?b?4pi6?=\n",
+        "Content-Type: multipart/mixed; boundary=\"festivus\";\n",
+        "\n",
+        "--festivus\n",
+        "Content-Type: text/html; charset=\"us-ascii\"\n",
+        "Content-Transfer-Encoding: base64\n",
+        "\n",
+        "PGh0bWw+PHA+SSB3YXMgdGhpbmtpbmcgYWJvdXQgcXVpdHRpbmcgdGhlICZsZHF1bztle\n",
+        "HBvcnRpbmcmcmRxdW87IHRvIGZvY3VzIGp1c3Qgb24gdGhlICZsZHF1bztpbXBvcnRpbm\n",
+        "cmcmRxdW87LDwvcD48cD5idXQgdGhlbiBJIHRob3VnaHQsIHdoeSBub3QgZG8gYm90aD8\n",
+        "gJiN4MjYzQTs8L3A+PC9odG1sPg==\n",
+        "--festivus\n",
+        "Content-Type: message/rfc822\n",
+        "\n",
+        "From: \"Cosmo Kramer\" <kramer@kramerica.com>\n",
+        "Subject: Exporting my book about coffee tables\n",
+        "Content-Type: multipart/mixed; boundary=\"giddyup\";\n",
+        "\n",
+        "--giddyup\n",
+        "Content-Type: text/plain; charset=\"utf-16\"\n",
+        "Content-Transfer-Encoding: quoted-printable\n",
+        "\n",
+        "=FF=FE=0C!5=D8\"=DD5=D8)=DD5=D8-=DD =005=D8*=DD5=D8\"=DD =005=D8\"=\n",
+        "=DD5=D85=DD5=D8-=DD5=D8,=DD5=D8/=DD5=D81=DD =005=D8*=DD5=D86=DD =\n",
+        "=005=D8=1F=DD5=D8,=DD5=D8,=DD5=D8(=DD =005=D8-=DD5=D8)=DD5=D8\"=\n",
+        "=DD5=D8=1E=DD5=D80=DD5=D8\"=DD!=00\n",
+        "--giddyup\n",
+        "Content-Type: image/gif; name*1=\"about \"; name*0=\"Book \";\n",
+        "              name*2*=utf-8''%e2%98%95 tables.gif\n",
+        "Content-Transfer-Encoding: Base64\n",
+        "Content-Disposition: attachment\n",
+        "\n",
+        "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7\n",
+        "--giddyup--\n",
+        "--festivus--\n",
+    ])
+
+    check_readme_message(sample)?
+    check_readme_message(to_crlf(sample))?
+}
+
+// ---------------------------------------------------------------------------
+// MIME container types: alternative, related, signed, digest, encoded rfc822
+// ---------------------------------------------------------------------------
+
+test "multipart alternative and fallbacks" {
+    let raw = cat([
+        "From: a@example.com\r\n",
+        "Subject: Alt\r\n",
+        "Content-Type: multipart/alternative; boundary=\"alt1\"\r\n",
+        "\r\n",
+        "--alt1\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Versão texto simples.\r\n",
+        "--alt1\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "\r\n",
+        "<p>Versão <b>HTML</b>.</p>\r\n",
+        "--alt1--\r\n",
+    ])
+    let msg = expect_some(move parse_str(raw), "alt")?
+    assert msg.body_text() == .Some("Versão texto simples.")
+    assert msg.body_html() == .Some("<p>Versão <b>HTML</b>.</p>")
+    assert !msg.has_attachments()
+
+    // Plain-only message falls back cleanly on body_html()
+    let plain_only = expect_some(move parse_str("Subject: Only Plain\r\n\r\nOi <mundo>!\r\n"), "plain")?
+    assert plain_only.body_text() == .Some("Oi <mundo>!\r\n")
+    assert plain_only.body_html() == .Some("<html><body>Oi &lt;mundo&gt;!<br/></body></html>")
+}
+
+test "multipart related inline cid attachments vs regular attachments" {
+    let raw = cat([
+        "From: shop@example.com\r\n",
+        "Subject: Related\r\n",
+        "Content-Type: multipart/related; boundary=\"rel1\"\r\n",
+        "\r\n",
+        "--rel1\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "\r\n",
+        "<p>Logo: <img src=\"cid:logo@example.com\"/></p>\r\n",
+        "--rel1\r\n",
+        "Content-Type: image/png; name=\"logo.png\"\r\n",
+        "Content-ID: <logo@example.com>\r\n",
+        "Content-Disposition: inline; filename=\"logo.png\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "iVBORw0KGgo=\r\n",
+        "--rel1--\r\n",
+    ])
+    let msg = expect_some(move parse_str(raw), "related")?
+    assert msg.body_html() == .Some("<p>Logo: <img src=\"cid:logo@example.com\"/></p>")
+    assert !msg.has_attachments()
+    assert msg.attachments().is_empty()
+
+    let inl = msg.inline_attachments()
+    assert inl.len() == 1
+    assert inl[0].is_inline
+    assert inl[0].kind is .InlineBinary
+    assert inl[0].content_id() == .Some("logo@example.com")
+    assert inl[0].attachment_name() == .Some("logo.png")
+    let png = msg.part_decoded(inl[0].id)
+    assert png.len() == 8
+    assert png[0] == 0x89u8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+}
+
+test "multipart signed and multipart digest" {
+    let signed = cat([
+        "From: sec@example.com\r\n",
+        "Subject: Signed\r\n",
+        "Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"sigb\"\r\n",
+        "\r\n",
+        "--sigb\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Mensagem assinada.\r\n",
+        "--sigb\r\n",
+        "Content-Type: application/pgp-signature; name=\"signature.asc\"\r\n",
+        "\r\n",
+        "-----BEGIN PGP SIGNATURE-----\r\n",
+        "FAKE\r\n",
+        "-----END PGP SIGNATURE-----\r\n",
+        "--sigb--\r\n",
+    ])
+    let msg_s = expect_some(move parse_str(signed), "signed")?
+    assert msg_s.body_text() == .Some("Mensagem assinada.")
+    let satts = msg_s.attachments()
+    assert satts.len() == 1
+    assert satts[0].attachment_name() == .Some("signature.asc")
+
+    // multipart/digest defaults child Content-Type to message/rfc822 (RFC 2046 Section 5.1.5)
+    let digest = cat([
+        "From: list@example.com\r\n",
+        "Subject: Weekly Digest\r\n",
+        "Content-Type: multipart/digest; boundary=\"dig1\"\r\n",
+        "\r\n",
+        "--dig1\r\n",
+        "\r\n",
+        "From: alice@example.com\r\n",
+        "Subject: Post 1\r\n",
+        "\r\n",
+        "Primeiro item.\r\n",
+        "--dig1\r\n",
+        "\r\n",
+        "From: bob@example.com\r\n",
+        "Subject: Post 2\r\n",
+        "\r\n",
+        "Segundo item.\r\n",
+        "--dig1--\r\n",
+    ])
+    let msg_d = expect_some(move parse_str(digest), "digest")?
+    let datts = msg_d.attachments()
+    assert datts.len() == 2
+    assert datts[0].is_message()
+    assert datts[1].is_message()
+    let m1 = expect_some(move msg_d.nested_message(datts[0].id), "m1")?
+    let m2 = expect_some(move msg_d.nested_message(datts[1].id), "m2")?
+    assert m1.subject() == .Some("Post 1")
+    assert m1.body_text() == .Some("Primeiro item.")
+    assert m2.subject() == .Some("Post 2")
+    assert m2.body_text() == .Some("Segundo item.")
+}
+
+test "base64 encoded nested message rfc822 and encoded nesting limit" {
+    // Base64 of: "From: inner@example.com\r\nSubject: Encoded Inner\r\n\r\nHello inner!"
+    let inner_b64 = "RnJvbTogaW5uZXJAZXhhbXBsZS5jb20NClN1YmplY3Q6IEVuY29kZWQgSW5uZXINCg0KSGVsbG8gaW5uZXIh"
+    let raw = cat([
+        "From: outer@example.com\r\n",
+        "Subject: Outer\r\n",
+        "Content-Type: multipart/mixed; boundary=\"encb\"\r\n",
+        "\r\n",
+        "--encb\r\n",
+        "Content-Type: message/rfc822\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        inner_b64,
+        "\r\n--encb--\r\n",
+    ])
+
+    let msg = expect_some(move parse_str(raw), "enc_msg")?
+    assert msg.message_count() == 2
+    let atts = msg.attachments()
+    assert atts.len() == 1
+    let nested = expect_some(move msg.nested_message(atts[0].id), "enc_nested")?
+    assert nested.subject() == .Some("Encoded Inner")
+    assert nested.body_text() == .Some("Hello inner!")
+
+    // With max_encoded_nesting = 0, stops decoding encoded nested messages cleanly with FLAG_NESTING_LIMIT
+    let limited = expect_some(move MessageParser.new().with_max_encoded_nesting(0).parse_str(raw), "limited")?
+    assert limited.message_count() == 1
+    let latts = limited.attachments()
+    assert latts.len() == 1
+    assert latts[0].flags.contains(FLAG_NESTING_LIMIT)
+}
+
+// ---------------------------------------------------------------------------
+// Upstream regressions: Issue #156, #175
+// ---------------------------------------------------------------------------
+
+test "issue 156 mid line boundary suffix and fallback delimiter" {
+    // Mid-line --BND is NOT a delimiter
+    let mid = cat([
+        "Content-Type: multipart/mixed; boundary=\"BND\"\r\n\r\n",
+        "--BND\r\nContent-Type: text/plain\r\n\r\n",
+        "visit --BND for details\r\nSECRET\r\n--BND--\r\n",
+    ])
+    let m1 = expect_some(move parse_str(mid), "m1")?
+    assert m1.part_count() == 2
+    assert m1.body_text() == .Some("visit --BND for details\r\nSECRET")
+    assert !m1.root_part().has_problems()
+
+    // --BNDX suffix is NOT a delimiter for --BND
+    let suf = cat([
+        "Content-Type: multipart/mixed; boundary=\"BND\"\r\n\r\n",
+        "--BND\r\nContent-Type: text/plain\r\n\r\n",
+        "first\r\n--BNDX not a delimiter\r\nlast\r\n--BND--\r\n",
+    ])
+    let m2 = expect_some(move parse_str(suf), "m2")?
+    assert m2.body_text() == .Some("first\r\n--BNDX not a delimiter\r\nlast")
+
+    // Fallback mid-line closing delimiter flags FLAG_FALLBACK_DELIMITER and closes cleanly
+    let fb = cat([
+        "Content-Type: multipart/mixed; boundary=\"BND\"\n\n",
+        "--BND\nContent-Type: text/plain\n\nfirst part\n",
+        "--BND\nContent-Type: text/plain\n\nsecond part ends here--BND--",
+    ])
+    let m3 = expect_some(move parse_str(fb), "m3")?
+    assert m3.body_text_at(0) == .Some("first part")
+    assert m3.body_text_at(1) == .Some("second part ends here")
+    if m3.part(2) is .Some(p2) {
+        assert p2.flags.contains(FLAG_FALLBACK_DELIMITER)
+    } else {
+        assert false
+    }
+    assert !m3.root_part().flags.contains(FLAG_UNTERMINATED)
+}
+
+test "issue 175 quote inside unquoted boundary and part_by_boundary" {
+    let raw = cat([
+        "Content-Type: multipart/mixed; boundary=<\"\">\r\n\r\n",
+        "--<\"\">\r\nContent-Type: text/plain\r\n\r\nHello\r\n--<x> stays\r\n--<\"\">--\r\n",
+    ])
+    let msg = expect_some(move parse_str(raw), "i175")?
+    assert msg.root_part().boundary == .Some("<\"\">")
+    assert msg.part_by_boundary("<\"\">") is .Some(_)
+    assert msg.part_by_boundary("missing") is .None
+    assert msg.body_text() == .Some("Hello\r\n--<x> stays")
+}
+
+// ---------------------------------------------------------------------------
+// MIME bomb / DoS limits & parse_headers / custom header forms
+// ---------------------------------------------------------------------------
+
+test "mime bomb depth and part limits do not panic" {
+    // Build a 12-level nested multipart message
+    let body = "Subject: Deep Bomb\r\n"
+    let depth: u64 = 12
+    for d in 0..depth {
+        let bname = "b"
+        bname.push(u64_to_str(d))
+        body.push("Content-Type: multipart/mixed; boundary=\"")
+        body.push(bname)
+        body.push("\"\r\n\r\n--")
+        body.push(bname)
+        body.push("\r\n")
+    }
+    body.push("Content-Type: text/plain\r\n\r\nLeaf payload\r\n")
+    let rev = depth
+    while rev > 0 {
+        rev -= 1
+        let bname = "b"
+        bname.push(u64_to_str(rev))
+        body.push("--")
+        body.push(bname)
+        body.push("--\r\n")
+    }
+
+    // With max_depth = 4, parsing stops cleanly and marks FLAG_LIMIT_REACHED
+    let p_depth = MessageParser.new().with_max_depth(4)
+    let m_depth = expect_some(move p_depth.parse_str(body), "m_depth")?
+    let saw_limit = for i in 0..m_depth.part_count() {
+        if m_depth.part(i) is .Some(pt) {
+            if pt.flags.contains(FLAG_LIMIT_REACHED) { break true }
+        }
+    } else {
+        false
+    }
+    assert saw_limit
+
+    // With max_parts = 3, never exceeds 3 parts
+    let p_parts = MessageParser.new().with_max_parts(3)
+    let m_parts = expect_some(move p_parts.parse_str(body), "m_parts")?
+    assert m_parts.part_count() <= 3
+
+    // Header count limit sets FLAG_HEADER_LIMIT
+    let many_hdrs = "H1: a\r\nH2: b\r\nH3: c\r\nH4: d\r\nSubject: Final\r\n\r\nBody"
+    let m_h = expect_some(move MessageParser.new().with_max_headers(2).parse_str(many_hdrs), "m_h")?
+    assert m_h.root_part().flags.contains(FLAG_HEADER_LIMIT)
+    assert m_h.headers().len() == 2
+}
+
+test "parse_headers fast mode and custom header form" {
+    let raw = cat([
+        "From: a@example.com\r\n",
+        "X-Custom-Date: Tue, 29 Dec 2026 12:00:00 -0300\r\n",
+        "Subject: Fast\r\n",
+        "Content-Type: multipart/mixed; boundary=\"fastb\"\r\n",
+        "\r\n",
+        "--fastb\r\nContent-Type: text/plain\r\n\r\nSkipped body\r\n--fastb--\r\n",
+    ])
+    let b: [u8] = raw
+    let parser = MessageParser.new().with_header("X-Custom-Date", .Date)
+    let msg = expect_some(move parser.parse_headers(b), "fast")?
+    assert msg.part_count() == 1
+    assert msg.subject() == .Some("Fast")
+    assert msg.body_text() == .None
+    assert !msg.has_attachments()
+    let custom = expect_some(move msg.header("x-custom-date"), "custom")?
+    let cdt = expect_some(move custom.value.as_datetime(), "cdt")?
+    assert cdt.to_rfc3339() == "2026-12-29T12:00:00-03:00"
+}
+
+// ---------------------------------------------------------------------------
+// Real-world Brazilian emails: Verification code (OTP) + NF-e XML/PDF
+// ---------------------------------------------------------------------------
+
+test "real world pt-br verification code email" {
+    let raw = cat([
+        "Delivered-To: alice@example.com\r\n",
+        "Received: from mail-out.servico.example (mail-out.servico.example [198.51.100.42])\r\n",
+        "    by mx.example.com with ESMTPS id VERIF2026\r\n",
+        "    (version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384)\r\n",
+        "    for <alice@example.com>; Tue, 29 Dec 2026 19:15:00 BRT\r\n",
+        "Authentication-Results: mx.example.com;\r\n",
+        "    spf=pass smtp.mailfrom=noreply@servico.example;\r\n",
+        "    dkim=pass header.d=servico.example header.s=default;\r\n",
+        "    dmarc=pass header.from=servico.example\r\n",
+        "From: =?UTF-8?Q?Seguran=C3=A7a_Conta?= <noreply@servico.example>\r\n",
+        "To: Alice Example <alice@example.com>\r\n",
+        "Reply-To: suporte@servico.example\r\n",
+        "Date: Tue, 29 Dec 2026 19:15:00 -0300\r\n",
+        "Message-ID: <otp-847291@servico.example>\r\n",
+        "Subject: =?UTF-8?Q?Seu_c=C3=B3digo_de_verifica=C3=A7=C3=A3o:=20847291?=\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/alternative; boundary=\"otp-bnd\"\r\n",
+        "\r\n",
+        "--otp-bnd\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n",
+        "\r\n",
+        "Ol=C3=A1 Alice,\r\n",
+        "Seu c=C3=B3digo de verifica=C3=A7=C3=A3o =C3=A9: 847291\r\n",
+        "V=C3=A1lido por 10 minutos.\r\n",
+        "--otp-bnd\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n",
+        "\r\n",
+        "<html><body><p>Ol&aacute; Alice,</p><p>Seu c=C3=B3digo: <strong>847291</strong></p></body></html>\r\n",
+        "--otp-bnd--\r\n",
+    ])
+
+    let msg = expect_some(move parse_str(raw), "otp")?
+    assert msg.subject() == .Some("Seu código de verificação: 847291")
+    let otp_from = expect_some(move msg.from(), "otp from")?
+    let sender = expect_some(move otp_from.first(), "otp sender")?
+    assert sender.name == .Some("Segurança Conta")
+    assert sender.address == .Some("noreply@servico.example")
+    let rt_list = expect_some(move msg.reply_to(), "rt")?
+    let rt = expect_some(move rt_list.first(), "rt first")?
+    assert rt.address == .Some("suporte@servico.example")
+    assert msg.message_id() == .Some("otp-847291@servico.example")
+    let otp_dt = expect_some(move msg.date(), "otp date")?
+    assert otp_dt.to_rfc3339() == "2026-12-29T19:15:00-03:00"
+
+    let hops = msg.all_received()
+    assert hops.len() == 1
+    assert hops[0].from_ip == .Some("198.51.100.42")
+    assert hops[0].tls_version == .Some(.TlsV1_3)
+    let hop_dt = expect_some(move hops[0].date, "hop date")?
+    assert hop_dt.to_rfc3339() == "2026-12-29T19:15:00-03:00"
+
+    let auths = msg.authentication_results()
+    assert auths.len() == 1
+    let spf_r = expect_some(move auths[0].result_for("spf"), "spf")?
+    let dkim_r = expect_some(move auths[0].result_for("dkim"), "dkim")?
+    let dmarc_r = expect_some(move auths[0].result_for("dmarc"), "dmarc")?
+    assert spf_r.result == "pass"
+    assert dkim_r.result == "pass"
+    assert dmarc_r.result == "pass"
+
+    let txt = expect_some(move msg.body_text(), "otp text")?
+    assert str_contains(txt, "847291")
+    assert str_contains(txt, "verificação")
+    let html = expect_some(move msg.body_html(), "otp html")?
+    assert str_contains(html, "<strong>847291</strong>")
+}
+
+test "real world nfse email with xml pdf attachments and inline logo" {
+    // Base64 of: "<?xml version=\"1.0\"?><NFSe><Numero>202600042</Numero></NFSe>"
+    let xml_b64 = "PD94bWwgdmVyc2lvbj0iMS4wIj8+PE5GU2U+PE51bWVybz4yMDI2MDAwNDI8L051bWVybz48L05GU2U+"
+    // Base64 of: "%PDF-1.4\n%DANFSe 202600042\n%%EOF"
+    let pdf_b64 = "JVBERi0xLjQKJURBTkZTZSAyMDI2MDAwNDIKJSVFT0Y="
+
+    let raw = cat([
+        "From: =?UTF-8?B?RmF0dXJhbWVudG8gRmlzY2Fs?= <fiscal@faturamento.example>\r\n",
+        "To: cliente@empresa.example\r\n",
+        "Cc: contabilidade@empresa.example\r\n",
+        "Date: Tue, 29 Dec 2026 15:40:10 -0300\r\n",
+        "Message-ID: <nfse-202600042@faturamento.example>\r\n",
+        "In-Reply-To: <pedido-991@empresa.example>\r\n",
+        "References: <pedido-991@empresa.example>\r\n",
+        "Subject: =?UTF-8?Q?NFS-e_N=C2=BA_202600042_-_Presta=C3=A7=C3=A3o_de_Servi=C3=A7os?=\r\n",
+        "Content-Type: multipart/mixed; boundary=\"mix-nfse\"\r\n",
+        "\r\n",
+        "--mix-nfse\r\n",
+        "Content-Type: multipart/related; boundary=\"rel-nfse\"\r\n",
+        "\r\n",
+        "--rel-nfse\r\n",
+        "Content-Type: text/html; charset=iso-8859-1\r\n",
+        "Content-Transfer-Encoding: quoted-printable\r\n",
+        "\r\n",
+        "<p><img src=\"cid:marca@nota\"/> Segue em anexo a nota de servi=E7o.</p>\r\n",
+        "--rel-nfse\r\n",
+        "Content-Type: image/gif; name=\"marca.gif\"\r\n",
+        "Content-ID: <marca@nota>\r\n",
+        "Content-Disposition: inline; filename=\"marca.gif\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7\r\n",
+        "--rel-nfse--\r\n",
+        "--mix-nfse\r\n",
+        "Content-Type: application/xml; name=\"nota.xml\"\r\n",
+        "Content-Disposition: attachment;\r\n",
+        "    filename*0*=UTF-8'pt-br'nota_fiscal_servi%C3;\r\n",
+        "    filename*1*=%A7o_202600042.xml\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        xml_b64,
+        "\r\n--mix-nfse\r\n",
+        "Content-Type: application/pdf\r\n",
+        "Content-Disposition: attachment; filename=\"DANFSe-202600042.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n",
+        "\r\n",
+        pdf_b64,
+        "\r\n--mix-nfse--\r\n",
+    ])
+
+    let msg = expect_some(move parse_str(raw), "nfse")?
+    assert msg.subject() == .Some("NFS-e Nº 202600042 - Prestação de Serviços")
+    let nfse_from = expect_some(move msg.from(), "nfse from")?
+    let sender = expect_some(move nfse_from.first(), "nfse sender")?
+    assert sender.name == .Some("Faturamento Fiscal")
+    let cc_list = expect_some(move msg.cc(), "cc")?
+    let cc_mb = expect_some(move cc_list.first(), "cc first")?
+    assert cc_mb.address == .Some("contabilidade@empresa.example")
+    assert msg.in_reply_to() == ["pedido-991@empresa.example"]
+    assert msg.references() == ["pedido-991@empresa.example"]
+    assert msg.body_html() == .Some("<p><img src=\"cid:marca@nota\"/> Segue em anexo a nota de serviço.</p>")
+    let btxt = expect_some(move msg.body_text(), "nfse text")?
+    assert str_contains(btxt, "nota de serviço.")
+
+    // 1 inline logo + 2 real attachments (XML + PDF)
+    let inl = msg.inline_attachments()
+    assert inl.len() == 1
+    assert inl[0].content_id() == .Some("marca@nota")
+
+    let atts = msg.attachments()
+    assert atts.len() == 2
+    assert msg.has_attachments()
+    assert atts[0].attachment_name() == .Some("nota_fiscal_serviço_202600042.xml")
+    assert atts[1].attachment_name() == .Some("DANFSe-202600042.pdf")
+
+    let xml_str = ""
+    push_utf8_lossy(mut xml_str, msg.part_decoded(atts[0].id).view_of())
+    assert xml_str == "<?xml version=\"1.0\"?><NFSe><Numero>202600042</Numero></NFSe>"
+
+    let pdf_str = ""
+    push_utf8_lossy(mut pdf_str, msg.part_decoded(atts[1].id).view_of())
+    assert str_contains(pdf_str, "%PDF-1.4")
+    assert str_contains(pdf_str, "DANFSe 202600042")
+}
+
+// ---------------------------------------------------------------------------
+// Malformed inputs & seeded fuzzing (never panic / never trap)
+// ---------------------------------------------------------------------------
+
+test "malformed emails never panic" {
+    // Empty and bare text without headers/blank line -> None
+    assert parse_str("") == .None
+    assert parse_str("just some text with no colon and no blank line") == .None
+
+    // Unterminated multipart boundary
+    let unclosed = cat([
+        "Subject: Unclosed\r\nContent-Type: multipart/mixed; boundary=\"u\"\r\n\r\n",
+        "--u\r\nContent-Type: text/plain\r\n\r\nStill here",
+    ])
+    let m_u = expect_some(move parse_str(unclosed), "unclosed")?
+    assert m_u.root_part().flags.contains(FLAG_UNTERMINATED)
+    assert m_u.body_text() == .Some("Still here")
+
+    // Unknown charset + unknown transfer encoding
+    let broken_body = cat([
+        "Subject: Broken\r\n",
+        "Content-Type: text/plain; charset=weird-9999\r\n",
+        "Content-Transfer-Encoding: weird-enc\r\n\r\n",
+        "raw payload",
+    ])
+    let m_b = expect_some(move parse_str(broken_body), "broken")?
+    let (txt_b, probs) = expect_some(move m_b.part_text_checked(0), "broken text")?
+    assert txt_b == "raw payload"
+    assert probs.contains(PROBLEM_UNKNOWN_TRANSFER_ENCODING)
+    assert probs.contains(PROBLEM_UNKNOWN_CHARSET)
+
+    // Unclosed quotes, comments, angle brackets, NUL bytes, broken encoded words
+    let weird: Vec<u8> = [
+        'F', 'r', 'o', 'm', ':', ' ', '"', 'u', 'n', 'c', 'l', 'o', 's', 'e', 'd', ' ',
+        '(', '(', 'c', ' ', '<', 'a', '@', 'b', '\r', '\n',
+        'D', 'a', 't', 'e', ':', ' ', '9', '9', '9', '9', ' ', 'X', 'X', 'X', '\r', '\n',
+        'C', 'o', 'n', 't', 'e', 'n', 't', '-', 'T', 'y', 'p', 'e', ':', ' ',
+        'm', 'u', 'l', 't', 'i', 'p', 'a', 'r', 't', '/', 'm', 'i', 'x', 'e', 'd', ';',
+        ' ', 'b', 'o', 'u', 'n', 'd', 'a', 'r', 'y', '=', '"', '\r', '\n',
+        '\r', '\n',
+        0u8, 0xFFu8, 0xFEu8, '-', '-', '\r', '\n',
+    ]
+    let m_w = expect_some(move parse(weird.view_of()), "weird")?
+    assert m_w.part_count() >= 1
+    let _ = m_w.body_text()
+    let _ = m_w.body_html()
+    let _ = m_w.attachments()
+    let _ = m_w.inline_attachments()
+}
+
+test "header folding sender bcc return path multiple received and all_attachments" {
+    let raw = cat([
+        "Return-Path: <bounce@sender.example>\r\n",
+        "Received: from edge2.example ([192.0.2.2]) by mx.example with ESMTPS id HOP2; Tue, 29 Dec 2026 12:02:00 +0000\r\n",
+        "Received: from edge1.example ([192.0.2.1]) by edge2.example with ESMTP id HOP1; Tue, 29 Dec 2026 12:01:00 +0000\r\n",
+        "Sender: bot@sender.example\r\n",
+        "From: \"Equipe\" <equipe@sender.example>\r\n",
+        "To: destino@example.com\r\n",
+        "Bcc: auditoria@example.com\r\n",
+        "Subject: Assunto longo\r\n",
+        "\tcontinuado na linha 2\r\n",
+        "   e linha 3 com =?ISO-8859-1?Q?a=E7=FAcar?=\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"mixall\"\r\n",
+        "\r\n",
+        "--mixall\r\n",
+        "Content-Type: multipart/related; boundary=\"relall\"\r\n",
+        "\r\n",
+        "--relall\r\n",
+        "Content-Type: multipart/alternative; boundary=\"altall\"\r\n",
+        "\r\n",
+        "--altall\r\n",
+        "Content-Type: text/plain; charset=windows-1252\r\n",
+        "\r\n",
+        "Texto simples.\r\n",
+        "--altall\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "\r\n",
+        "<p>HTML com <img src=\"cid:img1\"/> e <img src=\"cid:img2\"/></p>\r\n",
+        "--altall--\r\n",
+        "--relall\r\n",
+        "Content-Type: image/png\r\n",
+        "Content-ID: <img1>\r\n",
+        "\r\n",
+        "PNG1\r\n",
+        "--relall\r\n",
+        "Content-Type: image/png\r\n",
+        "Content-ID: <img2>\r\n",
+        "\r\n",
+        "PNG2\r\n",
+        "--relall--\r\n",
+        "--mixall\r\n",
+        "Content-Type: application/pdf; name=\"boleto.pdf\"\r\n",
+        "Content-Disposition: attachment; filename=\"boleto.pdf\"\r\n",
+        "\r\n",
+        "%PDF-1.7\r\n",
+        "--mixall--\r\n",
+    ])
+
+    let msg = expect_some(move parse_str(raw), "complex")?
+    assert msg.raw_bytes().len() == raw.len()
+    assert msg.mime_version() == .Some("1.0")
+    assert msg.return_path() == ["bounce@sender.example"]
+    assert msg.return_address() == .Some("bounce@sender.example")
+
+    let snd = expect_some(move msg.sender(), "sender")?
+    assert expect_some(move snd.first(), "snd first")?.address == .Some("bot@sender.example")
+    let bcc = expect_some(move msg.bcc(), "bcc")?
+    assert expect_some(move bcc.first(), "bcc first")?.address == .Some("auditoria@example.com")
+
+    assert msg.subject() == .Some("Assunto longo continuado na linha 2 e linha 3 com açúcar")
+    assert msg.headers_named("Received").len() == 2
+
+    let hops = msg.all_received()
+    assert hops.len() == 2
+    assert hops[0].id == .Some("HOP2")
+    assert hops[1].id == .Some("HOP1")
+    assert expect_some(move msg.received(), "oldest hop")?.id == .Some("HOP1")
+
+    assert msg.body_text() == .Some("Texto simples.")
+    assert str_contains(expect_some(move msg.body_html(), "html")?, "cid:img1")
+    assert msg.attachment_count() == 1
+    assert msg.inline_attachment_count() == 2
+    assert msg.all_attachments().len() == 3
+
+    let atts = msg.attachments()
+    assert atts[0].attachment_name() == .Some("boleto.pdf")
+    assert msg.part_decoded_len(atts[0].id) == 8
+    assert msg.part_raw_body(atts[0].id).len() == 8
+}
+
+test "seeded fuzz malformed bytes never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let palette: [u8; 24] = [
+        'F', 'r', 'o', 'm', ':', ' ', '\r', '\n', '-', ';', '=', '"',
+        '(', ')', '<', '>', '?', 'B', 'Q', '/', '@', ',', 0u8, 0xFFu8,
+    ]
+    let len = t.pick(120) + 1
+    let buf: Vec<u8> = []
+    for _ in 0..len {
+        let idx = t.pick(palette.len())
+        buf.push(palette[idx])
+    }
+    assert buf.len() == len
+    if parse(buf.view_of()) is .Some(msg) {
+        assert msg.part_count() >= 1
+        assert msg.message_count() >= 1
+        assert msg.raw_bytes().len() == len
+        let _ = msg.subject()
+        let _ = msg.from()
+        let _ = msg.date()
+        let _ = msg.body_text()
+        let _ = msg.body_html()
+        let _ = msg.attachments()
+        let _ = msg.inline_attachments()
+        let _ = msg.all_received()
+        let _ = msg.authentication_results()
+    }
+}

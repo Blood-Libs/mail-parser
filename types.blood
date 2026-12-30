@@ -1,0 +1,793 @@
+/// Core types, enums, flags, and low-level byte/text helpers for `mail_parser`.
+namespace mail_parser
+
+/// Declared Content-Transfer-Encoding of a MIME part.
+@derive(Eq, Show, Copy)
+pub enum Encoding {
+    /// `7bit`, `8bit`, `binary`, omitted, or unknown.
+    None,
+    /// `quoted-printable` (RFC 2045 Section 6.7).
+    QuotedPrintable,
+    /// `base64` (RFC 2045 Section 6.8).
+    Base64,
+}
+
+/// Supported character sets for email header and body decoding.
+@derive(Eq, Show, Copy)
+pub enum Charset {
+    Utf8,
+    UsAscii,
+    Utf7,
+    Utf16,
+    Utf16Le,
+    Utf16Be,
+    Iso8859_1,
+    Iso8859_2,
+    Iso8859_3,
+    Iso8859_4,
+    Iso8859_5,
+    Iso8859_6,
+    Iso8859_7,
+    Iso8859_8,
+    Iso8859_9,
+    Iso8859_10,
+    Iso8859_13,
+    Iso8859_14,
+    Iso8859_15,
+    Iso8859_16,
+    Windows1250,
+    Windows1251,
+    Windows1252,
+    Windows1253,
+    Windows1254,
+    Windows1255,
+    Windows1256,
+    Windows1257,
+    Windows1258,
+    Windows874,
+    Koi8R,
+    Koi8U,
+    Macintosh,
+    Ibm850,
+    Tis620,
+}
+
+/// Bitmask flags describing structural anomalies encountered while parsing a part.
+pub const FLAG_MISSING_DELIMITER: u8 = 1u8
+pub const FLAG_FALLBACK_DELIMITER: u8 = 2u8
+pub const FLAG_NO_BLANK_LINE: u8 = 4u8
+pub const FLAG_UNTERMINATED: u8 = 8u8
+pub const FLAG_NESTING_LIMIT: u8 = 16u8
+pub const FLAG_LIMIT_REACHED: u8 = 32u8
+pub const FLAG_HEADER_LIMIT: u8 = 64u8
+
+/// Structural flags on a parsed [[MessagePart]].
+@derive(Eq, Show, Copy)
+pub struct PartFlags {
+    pub bits: u8 = 0u8
+}
+
+pub fn PartFlags.empty() -> PartFlags {
+    PartFlags { bits: 0u8 }
+}
+
+pub fn PartFlags.from_bits(bits: u8) -> PartFlags {
+    PartFlags { bits }
+}
+
+pub fn PartFlags.is_empty(f: PartFlags) -> bool {
+    f.bits == 0u8
+}
+
+pub fn PartFlags.contains(f: PartFlags, mask: u8) -> bool {
+    (f.bits & mask) == mask
+}
+
+pub fn PartFlags.intersects(f: PartFlags, mask: u8) -> bool {
+    (f.bits & mask) != 0u8
+}
+
+pub fn PartFlags.with_flag(f: PartFlags, mask: u8) -> PartFlags {
+    PartFlags { bits: f.bits | mask }
+}
+
+/// Bitmask flags describing decoding problems on a part body (RFC 8621 `isEncodingProblem`).
+pub const PROBLEM_MALFORMED_TRANSFER_ENCODING: u8 = 1u8
+pub const PROBLEM_UNKNOWN_TRANSFER_ENCODING: u8 = 2u8
+pub const PROBLEM_UNKNOWN_CHARSET: u8 = 4u8
+pub const PROBLEM_MALFORMED_CHARSET: u8 = 8u8
+
+/// Problems detected during transfer-decoding or charset conversion.
+@derive(Eq, Show, Copy)
+pub struct DecodeProblems {
+    pub bits: u8 = 0u8
+}
+
+pub fn DecodeProblems.empty() -> DecodeProblems {
+    DecodeProblems { bits: 0u8 }
+}
+
+pub fn DecodeProblems.is_empty(p: DecodeProblems) -> bool {
+    p.bits == 0u8
+}
+
+pub fn DecodeProblems.contains(p: DecodeProblems, mask: u8) -> bool {
+    (p.bits & mask) == mask
+}
+
+pub fn DecodeProblems.with_problem(p: DecodeProblems, mask: u8) -> DecodeProblems {
+    DecodeProblems { bits: p.bits | mask }
+}
+
+/// Kind of content held by a [[MessagePart]].
+@derive(Eq, Show, Copy)
+pub enum PartKind {
+    Text,
+    Html,
+    Binary,
+    InlineBinary,
+    Multipart,
+    Message { nested_index: u64 },
+}
+
+/// RFC 8621 Section 4.1.4 body classification role of a [[MessagePart]].
+@derive(Eq, Show, Copy)
+pub enum PartRole {
+    Container,
+    TextBody,
+    HtmlBody,
+    CopiedBody,
+    MediaBody,
+    Attachment,
+    Dropped,
+}
+
+/// How a header field value is parsed.
+@derive(Eq, Show, Copy)
+pub enum HeaderForm {
+    Raw,
+    Text,
+    Addresses,
+    MessageIds,
+    CommaList,
+    Date,
+    ContentType,
+    Received,
+    AuthResults,
+    Ignore,
+}
+
+/// Known RFC 5322, MIME, mailing-list, authentication and common header field names.
+@derive(Eq, Show)
+pub enum HeaderName {
+    From,
+    To,
+    Cc,
+    Bcc,
+    ReplyTo,
+    Sender,
+    Subject,
+    Date,
+    MessageId,
+    InReplyTo,
+    References,
+    ReturnPath,
+    Received,
+    AuthenticationResults,
+    ContentType,
+    ContentDisposition,
+    ContentTransferEncoding,
+    ContentId,
+    ContentDescription,
+    ContentLocation,
+    ContentLanguage,
+    MimeVersion,
+    Comments,
+    Keywords,
+    ResentDate,
+    ResentFrom,
+    ResentSender,
+    ResentTo,
+    ResentCc,
+    ResentBcc,
+    ResentMessageId,
+    ListArchive,
+    ListHelp,
+    ListId,
+    ListOwner,
+    ListPost,
+    ListSubscribe,
+    ListUnsubscribe,
+    DeliveredTo,
+    DkimSignature,
+    ArcAuthenticationResults,
+    ArcMessageSignature,
+    ArcSeal,
+    ReceivedSpf,
+    AutoSubmitted,
+    Precedence,
+    UserAgent,
+    XMailer,
+    XPriority,
+    Other(str),
+}
+
+/// An RFC 5322 / RFC 3339 date and time with its timezone offset.
+@derive(Eq, Show, Copy)
+pub struct DateTime {
+    pub year: u16 = 0u16
+    pub month: u8 = 0u8
+    pub day: u8 = 0u8
+    pub hour: u8 = 0u8
+    pub minute: u8 = 0u8
+    pub second: u8 = 0u8
+    pub tz_before_gmt: bool = false
+    pub tz_hour: u8 = 0u8
+    pub tz_minute: u8 = 0u8
+}
+
+/// A single RFC 5322 mailbox (`display-name <addr-spec>`).
+@derive(Eq, Show)
+pub struct Mailbox {
+    pub name: Option<str>
+    pub address: Option<str>
+}
+
+/// An RFC 5322 address group (`group-name: mailbox, ...;`).
+@derive(Eq, Show)
+pub struct Group {
+    pub name: Option<str>
+    pub mailboxes: Vec<Mailbox>
+}
+
+/// An entry in an RFC 5322 address list: either a single mailbox or a named group.
+@derive(Eq, Show)
+pub enum Address {
+    Mailbox(Mailbox),
+    Group(Group),
+}
+
+/// Ordered list of RFC 5322 addresses and groups.
+@derive(Eq, Show)
+pub struct AddressList {
+    pub items: Vec<Address>
+}
+
+pub fn AddressList.empty() -> AddressList {
+    AddressList { items: [] }
+}
+
+pub fn AddressList.is_empty(list: AddressList) -> bool {
+    list.items.is_empty()
+}
+
+pub fn AddressList.len(list: AddressList) -> u64 {
+    list.items.len()
+}
+
+/// Returns the first mailbox in document order, looking inside groups if needed.
+pub fn AddressList.first(list: AddressList) -> Option<Mailbox> {
+    for item in list.items {
+        match item {
+            .Mailbox(m) => return .Some(m.clone()),
+            .Group(g) => {
+                if !g.mailboxes.is_empty() {
+                    return .Some(g.mailboxes[0].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Flattens all mailboxes across standalone entries and groups in document order.
+pub fn AddressList.mailboxes(list: AddressList) -> Vec<Mailbox> {
+    let out: Vec<Mailbox> = []
+    for item in list.items {
+        match item {
+            .Mailbox(m) => out.push(m.clone()),
+            .Group(g) => {
+                for m in g.mailboxes {
+                    out.push(m.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns true if the address list contains at least one group.
+pub fn AddressList.has_groups(list: AddressList) -> bool {
+    for item in list.items {
+        if item is .Group(_) { return true }
+    }
+    false
+}
+
+/// A name/value parameter on `Content-Type` or `Content-Disposition`.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub value: str
+}
+
+/// Parsed `Content-Type` or `Content-Disposition` header value.
+@derive(Eq, Show)
+pub struct ContentType {
+    pub ctype: str
+    pub subtype: Option<str>
+    pub params: Vec<Param>
+}
+
+/// Look up a parameter by name (ASCII case-insensitive), returning the last matching value.
+pub fn ContentType.param(ct: ContentType, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in ct.params {
+        if str_eq_ignore_case(p.name, key) {
+            found = .Some(p.value.clone())
+        }
+    }
+    found
+}
+
+pub fn ContentType.charset(ct: ContentType) -> Option<str> {
+    ct.param("charset")
+}
+
+pub fn ContentType.boundary(ct: ContentType) -> Option<str> {
+    ct.param("boundary")
+}
+
+pub fn ContentType.name(ct: ContentType) -> Option<str> {
+    ct.param("name")
+}
+
+pub fn ContentType.filename(ct: ContentType) -> Option<str> {
+    ct.param("filename")
+}
+
+pub fn ContentType.is_multipart(ct: ContentType) -> bool {
+    ct.ctype == "multipart"
+}
+
+pub fn ContentType.is_text(ct: ContentType) -> bool {
+    ct.ctype == "text"
+}
+
+/// Returns `"type/subtype"` if subtype is present, else `"type"`.
+pub fn ContentType.mime_type(ct: ContentType) -> str {
+    if ct.subtype is .Some(sub) {
+        let out = ct.ctype.clone()
+        out.push("/")
+        out.push(sub)
+        out
+    } else {
+        ct.ctype.clone()
+    }
+}
+
+/// Transport protocol reported in a `Received` trace header (RFC 3848 / RFC 5321).
+@derive(Eq, Show, Copy)
+pub enum Protocol {
+    Smtp,
+    Esmtp,
+    Esmtpa,
+    Esmtps,
+    Esmtpsa,
+    Lmtp,
+    Lmtpa,
+    Lmtps,
+    Lmtpsa,
+    Mms,
+    Utf8Smtp,
+    Utf8Smtpa,
+    Utf8Smtps,
+    Utf8Smtpsa,
+    Utf8Lmtp,
+    Utf8Lmtpa,
+    Utf8Lmtps,
+    Utf8Lmtpsa,
+    Http,
+    Https,
+    Imap,
+    Pop3,
+    Local,
+}
+
+/// SMTP greeting command reported in a `Received` header.
+@derive(Eq, Show, Copy)
+pub enum Greeting {
+    Helo,
+    Ehlo,
+    Lhlo,
+}
+
+/// TLS/SSL protocol version reported in a `Received` header.
+@derive(Eq, Show, Copy)
+pub enum TlsVersion {
+    SslV2,
+    SslV3,
+    TlsV1_0,
+    TlsV1_1,
+    TlsV1_2,
+    TlsV1_3,
+    DtlsV1_0,
+    DtlsV1_2,
+    DtlsV1_3,
+}
+
+/// Hostname or IP address in a `Received` header.
+@derive(Eq, Show)
+pub enum Host {
+    Name(str),
+    IpAddr(str),
+}
+
+/// Parsed `Received` trace header (RFC 5321 Section 4.4).
+@derive(Eq, Show)
+pub struct Received {
+    pub from: Option<Host> = .None
+    pub from_ip: Option<str> = .None
+    pub from_iprev: Option<str> = .None
+    pub by: Option<Host> = .None
+    pub for_addr: Option<str> = .None
+    pub with: Option<Protocol> = .None
+    pub tls_version: Option<TlsVersion> = .None
+    pub tls_cipher: Option<str> = .None
+    pub id: Option<str> = .None
+    pub ident: Option<str> = .None
+    pub helo: Option<Host> = .None
+    pub helo_cmd: Option<Greeting> = .None
+    pub via: Option<str> = .None
+    pub date: Option<DateTime> = .None
+}
+
+/// Single `ptype.property=value` attribute inside an `Authentication-Results` entry (RFC 8601).
+@derive(Eq, Show)
+pub struct AuthProp {
+    pub ptype: str
+    pub property: str
+    pub value: str
+}
+
+/// Single method evaluation inside an `Authentication-Results` header (e.g. `dkim=pass`).
+@derive(Eq, Show)
+pub struct AuthResult {
+    pub method: str
+    pub version: Option<str>
+    pub result: str
+    pub reason: Option<str>
+    pub props: Vec<AuthProp>
+}
+
+pub fn AuthResult.prop(ar: AuthResult, ptype: str, property: str) -> Option<str> {
+    for p in ar.props {
+        if str_eq_ignore_case(p.ptype, ptype) && str_eq_ignore_case(p.property, property) {
+            return .Some(p.value.clone())
+        }
+    }
+    .None
+}
+
+/// Parsed RFC 8601 `Authentication-Results` header.
+@derive(Eq, Show)
+pub struct AuthResults {
+    pub authserv_id: str
+    pub version: Option<u32>
+    pub results: Vec<AuthResult>
+}
+
+/// Look up the first result for a given authentication method (e.g. `"spf"`, `"dkim"`, `"dmarc"`).
+pub fn AuthResults.result_for(ar: AuthResults, method: str) -> Option<AuthResult> {
+    for r in ar.results {
+        if str_eq_ignore_case(r.method, method) {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Typed parsed value of an email header field.
+@derive(Eq, Show)
+pub enum HeaderValue {
+    Empty,
+    Text(str),
+    TextList(Vec<str>),
+    Address(AddressList),
+    DateTime(DateTime),
+    ContentType(ContentType),
+    Received(Received),
+    AuthResults(AuthResults),
+}
+
+pub fn HeaderValue.is_empty(v: HeaderValue) -> bool {
+    v is .Empty
+}
+
+pub fn HeaderValue.as_text(v: HeaderValue) -> Option<str> {
+    match v {
+        .Text(t) => .Some(t.clone()),
+        .TextList(items) => {
+            if items.is_empty() { .None } else { .Some(items[items.len() - 1].clone()) }
+        }
+        _ => .None,
+    }
+}
+
+pub fn HeaderValue.as_text_list(v: HeaderValue) -> Option<Vec<str>> {
+    match v {
+        .TextList(items) => .Some(items.clone()),
+        .Text(t) => .Some([t.clone()]),
+        _ => .None,
+    }
+}
+
+pub fn HeaderValue.as_address(v: HeaderValue) -> Option<AddressList> {
+    match v {
+        .Address(a) => .Some(a.clone()),
+        _ => .None,
+    }
+}
+
+pub fn HeaderValue.as_datetime(v: HeaderValue) -> Option<DateTime> {
+    match v {
+        .DateTime(dt) => .Some(dt),
+        _ => .None,
+    }
+}
+
+pub fn HeaderValue.as_content_type(v: HeaderValue) -> Option<ContentType> {
+    match v {
+        .ContentType(ct) => .Some(ct.clone()),
+        _ => .None,
+    }
+}
+
+pub fn HeaderValue.as_received(v: HeaderValue) -> Option<Received> {
+    match v {
+        .Received(r) => .Some(r.clone()),
+        _ => .None,
+    }
+}
+
+pub fn HeaderValue.as_auth_results(v: HeaderValue) -> Option<AuthResults> {
+    match v {
+        .AuthResults(a) => .Some(a.clone()),
+        _ => .None,
+    }
+}
+
+/// A parsed header field belonging to a message or MIME part.
+@derive(Eq, Show)
+pub struct Header {
+    pub name: HeaderName
+    pub raw_name: str
+    pub raw_value: str
+    pub value: HeaderValue
+    pub offset_field: u64
+    pub offset_start: u64
+    pub offset_end: u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal ASCII / byte helpers shared across modules
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline
+priv fn is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn bytes_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_eq_literal(a: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    if a.len() != lb.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != lb[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_eq_ignore_case_str(a: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    bytes_eq_ignore_case(a, lb)
+}
+
+priv fn str_eq_ignore_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    bytes_eq_ignore_case(ab, bb)
+}
+
+priv fn trim_fws_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
+    let lim = if end <= data.len() { end } else { data.len() }
+    let s = if start <= lim { start } else { lim }
+    while s < lim && is_ascii_ws(data[s]) {
+        s += 1
+    }
+    let e = lim
+    while e > s && is_ascii_ws(data[e - 1]) {
+        e -= 1
+    }
+    (s, e)
+}
+
+priv fn trim_blank_range(data: [u8], start: u64, end: u64) -> (u64, u64) {
+    let lim = if end <= data.len() { end } else { data.len() }
+    let s = if start <= lim { start } else { lim }
+    while s < lim && is_blank(data[s]) {
+        s += 1
+    }
+    let e = lim
+    while e > s && is_blank(data[e - 1]) {
+        e -= 1
+    }
+    (s, e)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// Validates and appends UTF-8 `bytes` to `out`, replacing each maximal subpart of an
+/// ill-formed UTF-8 byte sequence with U+FFFD. Returns `true` if any byte was replaced.
+priv fn push_utf8_lossy(mut out: str, bytes: [u8]) -> bool {
+    if bytes.is_empty() { return false }
+    // Fast path: if the whole slice is valid UTF-8, append in one shot.
+    let valid_res = try std.text.push_utf8(mut out, bytes)
+    if valid_res is .Ok(_) {
+        return false
+    }
+    let n = bytes.len()
+    let i: u64 = 0
+    let replaced = false
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            // Batch contiguous ASCII run for speed
+            while i < n {
+                let c = bytes[i]
+                if c < 0x80u8 {
+                    std.text.push_byte(mut out, c)
+                    i += 1
+                } else {
+                    break
+                }
+            }
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1 < n {
+                let b1 = bytes[i + 1]
+                if b1 >= 0x80u8 && b1 <= 0xBFu8 {
+                    let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+                    std.text.push_scalar(mut out, cp)
+                    i += 2
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    replaced = true
+                    i += 1
+                }
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                replaced = true
+                i += 1
+            }
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            let lo1: u8 = if b0 == 0xE0u8 { 0xA0u8 } else { 0x80u8 }
+            let hi1: u8 = if b0 == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 }
+            if i + 1 < n && bytes[i + 1] >= lo1 && bytes[i + 1] <= hi1 {
+                let b1 = bytes[i + 1]
+                if i + 2 < n && bytes[i + 2] >= 0x80u8 && bytes[i + 2] <= 0xBFu8 {
+                    let b2 = bytes[i + 2]
+                    let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                        | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                        | (b2 & 0x3Fu8).to_u32()
+                    std.text.push_scalar(mut out, cp)
+                    i += 3
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    replaced = true
+                    i += 2
+                }
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                replaced = true
+                i += 1
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            let lo1: u8 = if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+            let hi1: u8 = if b0 == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+            if i + 1 < n && bytes[i + 1] >= lo1 && bytes[i + 1] <= hi1 {
+                let b1 = bytes[i + 1]
+                if i + 2 < n && bytes[i + 2] >= 0x80u8 && bytes[i + 2] <= 0xBFu8 {
+                    let b2 = bytes[i + 2]
+                    if i + 3 < n && bytes[i + 3] >= 0x80u8 && bytes[i + 3] <= 0xBFu8 {
+                        let b3 = bytes[i + 3]
+                        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                            | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                            | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                            | (b3 & 0x3Fu8).to_u32()
+                        std.text.push_scalar(mut out, cp)
+                        i += 4
+                    } else {
+                        std.text.push_scalar(mut out, 0xFFFDu32)
+                        replaced = true
+                        i += 3
+                    }
+                } else {
+                    std.text.push_scalar(mut out, 0xFFFDu32)
+                    replaced = true
+                    i += 2
+                }
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                replaced = true
+                i += 1
+            }
+        } else {
+            std.text.push_scalar(mut out, 0xFFFDu32)
+            replaced = true
+            i += 1
+        }
+    }
+    replaced
+}
+
+priv fn from_utf8_lossy(bytes: [u8]) -> str {
+    let out = std.text.with_capacity(bytes.len())
+    let _ = push_utf8_lossy(mut out, bytes)
+    out
+}
+
+priv fn ascii_lower_from_bytes(bytes: [u8]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    let all_ascii = for b in bytes {
+        if b >= 0x80u8 {
+            break false
+        }
+        buf.push_byte(ascii_lower_byte(b))
+    } else {
+        true
+    }
+    if all_ascii {
+        return buf.to_str() ?? ""
+    }
+    let lossy = from_utf8_lossy(bytes)
+    let lb: [u8] = lossy
+    let tmp = std.bytes.Bytes.with_capacity(lb.len())
+    for b in lb {
+        tmp.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    tmp.to_str() ?? lossy
+}

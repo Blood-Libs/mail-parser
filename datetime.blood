@@ -1,0 +1,635 @@
+/// RFC 5322 / 2822 / 822 and RFC 3339 date-time parsing, formatting, and timestamp math.
+namespace mail_parser
+
+priv const DOW_NAMES: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+priv const MONTH_NAMES: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+// ---------------------------------------------------------------------------
+// Euclidean division / remainder helpers (exact for negative pre-1970 timestamps)
+// ---------------------------------------------------------------------------
+
+priv fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 {
+        if b > 0i64 { q - 1i64 } else { q + 1i64 }
+    } else {
+        q
+    }
+}
+
+priv fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0i64 {
+        if b > 0i64 { r + b } else { r - b }
+    } else {
+        r
+    }
+}
+
+priv fn is_leap_year(year: u16) -> bool {
+    (year % 4u16 == 0u16) && (year % 100u16 != 0u16 || year % 400u16 == 0u16)
+}
+
+priv fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn expand_obs_year(year: u32) -> u32 {
+    if year <= 49u32 {
+        year + 2000u32
+    } else if year <= 999u32 {
+        year + 1900u32
+    } else {
+        year
+    }
+}
+
+priv fn push_two_digits(mut out: str, val: u8) {
+    if val >= 100u8 {
+        let d0: u8 = ((val / 100u8) % 10u8) + '0'
+        if d0 < 128u8 { std.text.push_byte(mut out, d0) }
+    }
+    let d1: u8 = ((val / 10u8) % 10u8) + '0'
+    let d2: u8 = (val % 10u8) + '0'
+    if d1 < 128u8 { std.text.push_byte(mut out, d1) }
+    if d2 < 128u8 { std.text.push_byte(mut out, d2) }
+}
+
+priv fn push_four_year(mut out: str, year: u16) {
+    if year >= 10000u16 {
+        let d0: u8 = ((year / 10000u16) % 10u16).to_u8() + '0'
+        if d0 < 128u8 { std.text.push_byte(mut out, d0) }
+    }
+    push_two_digits(mut out, ((year / 100u16) % 100u16).to_u8())
+    push_two_digits(mut out, (year % 100u16).to_u8())
+}
+
+// ---------------------------------------------------------------------------
+// DateTime methods
+// ---------------------------------------------------------------------------
+
+/// Whether all fields fall in reasonable calendar/clock ranges (years 1900..=3000).
+pub fn DateTime.is_valid(dt: DateTime) -> bool {
+    dt.year >= 1900u16 && dt.year <= 3000u16
+        && dt.month >= 1u8 && dt.month <= 12u8
+        && dt.day >= 1u8 && dt.day <= 31u8
+        && dt.hour <= 23u8
+        && dt.minute <= 59u8
+        && dt.second <= 59u8
+        && dt.tz_hour <= 23u8
+        && dt.tz_minute <= 59u8
+}
+
+/// Seconds since Unix epoch ignoring timezone offset.
+pub fn DateTime.to_timestamp_local(dt: DateTime) -> i64 {
+    let m = dt.month.to_i64()
+    let y = dt.year.to_i64()
+    let carry: i64 = if m < 3i64 { 1i64 } else { 0i64 }
+    let m_adj: i64 = if m < 3i64 { m + 9i64 } else { m - 3i64 }
+    let y_adj: i64 = y + 4800i64 - carry
+    let month_days: i64 = (m_adj * 62719i64 + 769i64) / 2048i64
+    let leap_days: i64 = y_adj / 4i64 - y_adj / 100i64 + y_adj / 400i64
+    let days: i64 = y_adj * 365i64 + leap_days + month_days + (dt.day.to_i64() - 1i64) - 2472632i64
+    days * 86400i64
+        + dt.hour.to_i64() * 3600i64
+        + dt.minute.to_i64() * 60i64
+        + dt.second.to_i64()
+}
+
+/// Seconds since Unix epoch applying the timezone offset.
+pub fn DateTime.to_timestamp(dt: DateTime) -> i64 {
+    let offset: i64 = dt.tz_hour.to_i64() * 3600i64 + dt.tz_minute.to_i64() * 60i64
+    if dt.tz_before_gmt {
+        dt.to_timestamp_local() + offset
+    } else {
+        dt.to_timestamp_local() - offset
+    }
+}
+
+/// Constructs a UTC [[DateTime]] from seconds since the Unix epoch.
+pub fn DateTime.from_timestamp(timestamp: i64) -> DateTime {
+    let z: i64 = div_euclid_i64(timestamp, 86400i64) + 719468i64
+    let seconds: i64 = rem_euclid_i64(timestamp, 86400i64)
+    let era: i64 = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe: u64 = (z - era * 146097i64).to_u64()
+    let yoe: u64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe.to_i64() + era * 400i64
+    let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: u64 = (5 * doy + 2) / 153
+    let d: u64 = doy - (153 * mp + 2) / 5 + 1
+    let m: u64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year_i64: i64 = y + if m <= 2 { 1i64 } else { 0i64 }
+    let h = seconds / 3600i64
+    let mn = (seconds / 60i64) % 60i64
+    let s = seconds % 60i64
+    let clamped_y = std.num.clamp(year_i64, 0i64, 65535i64)
+    DateTime {
+        year: clamped_y.to_u16(),
+        month: m.to_u8(),
+        day: d.to_u8(),
+        hour: h.to_u8(),
+        minute: mn.to_u8(),
+        second: s.to_u8(),
+        tz_before_gmt: false,
+        tz_hour: 0u8,
+        tz_minute: 0u8,
+    }
+}
+
+/// Day of week: 0 = Sunday .. 6 = Saturday.
+pub fn DateTime.day_of_week(dt: DateTime) -> u8 {
+    let day_num = div_euclid_i64(dt.to_timestamp_local(), 86400i64)
+    rem_euclid_i64(day_num + 4i64, 7i64).to_u8()
+}
+
+/// Julian day number.
+pub fn DateTime.julian_day(dt: DateTime) -> i64 {
+    let day = dt.day.to_i64()
+    let month: i64 = if dt.month > 2u8 { dt.month.to_i64() - 3i64 } else { dt.month.to_i64() + 9i64 }
+    let year: i64 = if dt.month > 2u8 { dt.year.to_i64() } else { dt.year.to_i64() - 1i64 }
+    let c = year / 100i64
+    (c * 146097i64) / 4i64 + ((year - c * 100i64) * 1461i64) / 4i64 + (month * 153i64 + 2i64) / 5i64 + day + 1721119i64
+}
+
+/// Converts the instant to another timezone specified as seconds east of UTC (negative for west).
+pub fn DateTime.to_timezone(dt: DateTime, tz_seconds: i64) -> DateTime {
+    let base = dt.to_timestamp()
+    let shifted = base + tz_seconds
+    let out = DateTime.from_timestamp(shifted)
+    let neg = tz_seconds < 0i64
+    let abs_tz: u64 = if neg { (-tz_seconds).to_u64() } else { tz_seconds.to_u64() }
+    let hrs = abs_tz / 3600
+    let mins = (abs_tz % 3600) / 60
+    DateTime {
+        tz_before_gmt: neg,
+        tz_hour: if hrs > 255 { 255u8 } else { hrs.to_u8() },
+        tz_minute: mins.to_u8(),
+        ..out
+    }
+}
+
+priv fn zone_sign_str(dt: DateTime) -> str {
+    if dt.tz_before_gmt && (dt.tz_hour > 0u8 || dt.tz_minute > 0u8) { "-" } else { "+" }
+}
+
+/// Formats as RFC 5322 (`Sat, 20 Nov 2021 14:22:01 -0800`).
+pub fn DateTime.to_rfc822(dt: DateTime) -> str {
+    let out = std.text.with_capacity(32)
+    let dow = dt.day_of_week().to_u64()
+    if dow < 7 { out.push(DOW_NAMES[dow]) }
+    out.push(", ")
+    if dt.day < 10u8 {
+        let d: u8 = dt.day + '0'
+        if d < 128u8 { std.text.push_byte(mut out, d) }
+    } else {
+        push_two_digits(mut out, dt.day)
+    }
+    std.text.push_byte(mut out, ' ')
+    if dt.month >= 1u8 && dt.month <= 12u8 {
+        out.push(MONTH_NAMES[(dt.month - 1u8).to_u64()])
+    }
+    std.text.push_byte(mut out, ' ')
+    push_four_year(mut out, dt.year)
+    std.text.push_byte(mut out, ' ')
+    push_two_digits(mut out, dt.hour)
+    std.text.push_byte(mut out, ':')
+    push_two_digits(mut out, dt.minute)
+    std.text.push_byte(mut out, ':')
+    push_two_digits(mut out, dt.second)
+    std.text.push_byte(mut out, ' ')
+    out.push(zone_sign_str(dt))
+    push_two_digits(mut out, dt.tz_hour)
+    push_two_digits(mut out, dt.tz_minute)
+    out
+}
+
+/// Formats as RFC 3339 (`2021-11-20T14:22:01-08:00` or `2021-11-20T22:22:01Z`).
+pub fn DateTime.to_rfc3339(dt: DateTime) -> str {
+    let out = std.text.with_capacity(26)
+    push_four_year(mut out, dt.year)
+    std.text.push_byte(mut out, '-')
+    push_two_digits(mut out, dt.month)
+    std.text.push_byte(mut out, '-')
+    push_two_digits(mut out, dt.day)
+    std.text.push_byte(mut out, 'T')
+    push_two_digits(mut out, dt.hour)
+    std.text.push_byte(mut out, ':')
+    push_two_digits(mut out, dt.minute)
+    std.text.push_byte(mut out, ':')
+    push_two_digits(mut out, dt.second)
+    if dt.tz_hour != 0u8 || dt.tz_minute != 0u8 {
+        out.push(zone_sign_str(dt))
+        push_two_digits(mut out, dt.tz_hour)
+        std.text.push_byte(mut out, ':')
+        push_two_digits(mut out, dt.tz_minute)
+    } else {
+        std.text.push_byte(mut out, 'Z')
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RFC 3339 parser
+// ---------------------------------------------------------------------------
+
+priv fn two_ascii_digits(a: u8, b: u8) -> Option<u8> {
+    if a >= '0' && a <= '9' && b >= '0' && b <= '9' {
+        .Some((a - '0') * 10u8 + (b - '0'))
+    } else {
+        .None
+    }
+}
+
+/// Parses an RFC 3339 date-time string (e.g. `2021-11-20T14:22:01-08:00` or `2021-11-20T22:22:01Z`).
+pub fn DateTime.parse_rfc3339(input: str) -> Option<DateTime> {
+    let b: [u8] = input
+    let n = b.len()
+    if n < 19 { return .None }
+    if b[4] != '-' || b[7] != '-' || (b[10] != 'T' && b[10] != 't') || b[13] != ':' || b[16] != ':' {
+        return .None
+    }
+    let y_hi = two_ascii_digits(b[0], b[1])?
+    let y_lo = two_ascii_digits(b[2], b[3])?
+    let month = two_ascii_digits(b[5], b[6])?
+    let day = two_ascii_digits(b[8], b[9])?
+    let hour = two_ascii_digits(b[11], b[12])?
+    let minute = two_ascii_digits(b[14], b[15])?
+    let second = two_ascii_digits(b[17], b[18])?
+    let year: u16 = y_hi.to_u16() * 100u16 + y_lo.to_u16()
+
+    let i: u64 = 19
+    // Optional fractional seconds
+    if i < n && b[i] == '.' {
+        i += 1
+        let frac_digits: u64 = 0
+        while i < n && b[i] >= '0' && b[i] <= '9' {
+            frac_digits += 1
+            i += 1
+        }
+        if frac_digits == 0 { return .None }
+    }
+    let tz_before_gmt = false
+    let tz_hour: u8 = 0u8
+    let tz_minute: u8 = 0u8
+    if i == n {
+        // LocalDateTime without offset -> UTC offset 0
+    } else if i + 1 == n && (b[i] == 'Z' || b[i] == 'z') {
+        // Explicit UTC
+    } else if i + 6 == n && (b[i] == '+' || b[i] == '-') && b[i + 3] == ':' {
+        tz_before_gmt = b[i] == '-'
+        tz_hour = two_ascii_digits(b[i + 1], b[i + 2])?
+        tz_minute = two_ascii_digits(b[i + 4], b[i + 5])?
+    } else {
+        return .None
+    }
+
+    let dim = days_in_month(year, month)
+    if dim == 0u8 || day < 1u8 || day > dim || hour > 23u8 || minute > 59u8 || second > 60u8 || tz_hour > 23u8 || tz_minute > 59u8 {
+        return .None
+    }
+    .Some(DateTime { year, month, day, hour, minute, second, tz_before_gmt, tz_hour, tz_minute })
+}
+
+// ---------------------------------------------------------------------------
+// RFC 5322 / 2822 / 822 & legacy date parser
+// ---------------------------------------------------------------------------
+
+priv fn month_from_name(word: [u8]) -> Option<u8> {
+    if word.len() < 3 { return .None }
+    let low = ascii_lower_from_bytes(word)
+    match low {
+        "jan" | "january" => .Some(1u8),
+        "feb" | "february" => .Some(2u8),
+        "mar" | "march" => .Some(3u8),
+        "apr" | "april" => .Some(4u8),
+        "may" => .Some(5u8),
+        "jun" | "june" => .Some(6u8),
+        "jul" | "july" => .Some(7u8),
+        "aug" | "august" => .Some(8u8),
+        "sep" | "sept" | "september" => .Some(9u8),
+        "oct" | "october" => .Some(10u8),
+        "nov" | "november" => .Some(11u8),
+        "dec" | "december" => .Some(12u8),
+        _ => .None,
+    }
+}
+
+priv fn is_dow_word(word: [u8]) -> bool {
+    let low = ascii_lower_from_bytes(word)
+    match low {
+        "sun" | "mon" | "tue" | "wed" | "thu" | "fri" | "sat"
+            | "sunday" | "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" => true,
+        _ => false,
+    }
+}
+
+/// Maps named RFC 5322 / legacy / regional timezone abbreviations (including UTC, GMT, BRT, BRST, etc.)
+/// to `(tz_before_gmt, tz_hour, tz_minute)`.
+priv fn named_tz_offset(word: [u8]) -> Option<(bool, u8, u8)> {
+    let low = ascii_lower_from_bytes(word)
+    match low {
+        "utc" | "gmt" | "ut" | "z" | "wet" => .Some((false, 0u8, 0u8)),
+        "edt" | "ast" | "clt" => .Some((true, 4u8, 0u8)),
+        "est" | "cdt" | "cot" | "pet" => .Some((true, 5u8, 0u8)),
+        "cst" | "mdt" => .Some((true, 6u8, 0u8)),
+        "mst" | "pdt" => .Some((true, 7u8, 0u8)),
+        "pst" | "akdt" => .Some((true, 8u8, 0u8)),
+        "akst" => .Some((true, 9u8, 0u8)),
+        "hst" => .Some((true, 10u8, 0u8)),
+        "brt" | "art" | "adt" | "clst" | "uyt" => .Some((true, 3u8, 0u8)),
+        "brst" | "uyst" => .Some((true, 2u8, 0u8)),
+        "nst" => .Some((true, 3u8, 30u8)),
+        "ndt" => .Some((true, 2u8, 30u8)),
+        "cet" | "west" | "bst" | "wat" => .Some((false, 1u8, 0u8)),
+        "cest" | "eet" | "sast" | "cat" => .Some((false, 2u8, 0u8)),
+        "eest" | "msk" | "eat" | "trt" => .Some((false, 3u8, 0u8)),
+        "ist" => .Some((false, 5u8, 30u8)),
+        "jst" | "kst" => .Some((false, 9u8, 0u8)),
+        "aest" => .Some((false, 10u8, 0u8)),
+        "aedt" => .Some((false, 11u8, 0u8)),
+        "nzst" => .Some((false, 12u8, 0u8)),
+        "nzdt" => .Some((false, 13u8, 0u8)),
+        _ => .None,
+    }
+}
+
+priv fn parse_u32_digits(bytes: [u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 6 { return .None }
+    let val: u32 = 0u32
+    for b in bytes {
+        if b < '0' || b > '9' { return .None }
+        val = val * 10u32 + (b - '0').to_u32()
+    }
+    .Some(val)
+}
+
+priv fn parse_numeric_tz(tok: [u8]) -> Option<(bool, u8, u8)> {
+    let n = tok.len()
+    if n < 2 { return .None }
+    let sign = tok[0]
+    if sign != '+' && sign != '-' { return .None }
+    let neg = sign == '-'
+    // Collect digits (skip optional ':' in +HH:MM)
+    let digits: Vec<u8> = []
+    for i in 1..n {
+        let c = tok[i]
+        if c >= '0' && c <= '9' {
+            digits.push(c)
+        } else if c == ':' && i == 3 {
+            // allow +HH:MM
+        } else {
+            return .None
+        }
+    }
+    let dn = digits.len()
+    if dn == 4 {
+        let hh = (digits[0] - '0') * 10u8 + (digits[1] - '0')
+        let mm = (digits[2] - '0') * 10u8 + (digits[3] - '0')
+        .Some((neg, hh % 24u8, mm % 60u8))
+    } else if dn == 3 {
+        let hh = digits[0] - '0'
+        let mm = (digits[1] - '0') * 10u8 + (digits[2] - '0')
+        .Some((neg, hh % 24u8, mm % 60u8))
+    } else if dn == 2 {
+        let hh = (digits[0] - '0') * 10u8 + (digits[1] - '0')
+        .Some((neg, hh % 24u8, 0u8))
+    } else if dn == 1 {
+        let hh = digits[0] - '0'
+        .Some((neg, hh % 24u8, 0u8))
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hms_token(tok: [u8]) -> Option<(u8, u8, u8)> {
+    // Expects HH:MM or HH:MM:SS (1 or 2 digits per component)
+    let n = tok.len()
+    let c1: Option<u64> = .None
+    let c2: Option<u64> = .None
+    for i in 0..n {
+        if tok[i] == ':' {
+            if c1 is .None {
+                c1 = .Some(i)
+            } else if c2 is .None {
+                c2 = .Some(i)
+            } else {
+                return .None
+            }
+        }
+    }
+    let .Some(p1) = c1 else { return .None }
+    let h_val = parse_u32_digits(tok[0..p1])?
+    let m_end = if c2 is .Some(p2) { p2 } else { n }
+    let m_val = parse_u32_digits(tok[p1 + 1..m_end])?
+    let s_val: u32 = if c2 is .Some(p2) {
+        if p2 + 1 < n {
+            parse_u32_digits(tok[p2 + 1..n])?
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    if h_val > 255u32 || m_val > 255u32 || s_val > 255u32 { return .None }
+    .Some((h_val.to_u8(), m_val.to_u8(), s_val.to_u8()))
+}
+
+/// Strips RFC 5322 comments and splits an RFC 5322 date slice into tokens (stopping at field end).
+/// A `;` resets earlier tokens (handling `Received`-style trailers).
+priv fn tokenize_date_bytes(raw: [u8]) -> Vec<Vec<u8>> {
+    let lim = first_field_end(raw)
+    let tokens: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < lim {
+        let b = raw[i]
+        if is_ascii_ws(b) || b == ',' {
+            i += 1
+        } else if b == ';' {
+            tokens.clear()
+            i += 1
+        } else if b == '(' {
+            // Skip nested comments
+            let depth: u64 = 1
+            i += 1
+            while i < lim && depth > 0 {
+                let c = raw[i]
+                if c == '\\' && i + 1 < lim {
+                    i += 2
+                } else if c == '(' {
+                    depth += 1
+                    i += 1
+                } else if c == ')' {
+                    depth -= 1
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            let tok: Vec<u8> = []
+            // Handle '+' or '-' starting a numeric timezone token
+            if b == '+' || b == '-' {
+                tok.push(b)
+                i += 1
+                while i < lim && !is_ascii_ws(raw[i]) && raw[i] != ',' && raw[i] != '(' && raw[i] != ';' {
+                    tok.push(raw[i])
+                    i += 1
+                }
+                tokens.push(move tok)
+            } else {
+                while i < lim && !is_ascii_ws(raw[i]) && raw[i] != ',' && raw[i] != '(' && raw[i] != ';' {
+                    // Break before '+' or '-' inside token if we already collected digits/letters
+                    if (raw[i] == '+' || raw[i] == '-') && !tok.is_empty() {
+                        break
+                    }
+                    tok.push(raw[i])
+                    i += 1
+                }
+                if !tok.is_empty() {
+                    tokens.push(move tok)
+                }
+            }
+        }
+    }
+    tokens
+}
+
+/// Parses an RFC 5322 / 2822 / 822 or legacy date byte slice into a [[DateTime]].
+pub fn parse_date_bytes(raw: [u8]) -> Option<DateTime> {
+    let tokens = tokenize_date_bytes(raw)
+    if tokens.len() < 4 { return .None }
+
+    let idx: u64 = 0
+    // Skip optional day-of-week name
+    if is_dow_word(tokens[idx].view_of()) {
+        idx += 1
+    }
+    if idx + 3 >= tokens.len() { return .None }
+
+    let day_opt: Option<u32> = .None
+    let month_opt: Option<u8> = .None
+    let year_opt: Option<u32> = .None
+    let hour: u8 = 0u8
+    let minute: u8 = 0u8
+    let second: u8 = 0u8
+    let has_time = false
+    let tz_before_gmt = false
+    let tz_hour: u8 = 0u8
+    let tz_minute: u8 = 0u8
+    let has_tz = false
+
+    // Detect legacy ctime/asctime layout: Month Day HH:MM:SS [TZ] Year
+    if month_from_name(tokens[idx].view_of()) is .Some(m0) {
+        month_opt = .Some(m0)
+        idx += 1
+        if idx < tokens.len() {
+            if parse_u32_digits(tokens[idx].view_of()) is .Some(d0) {
+                day_opt = .Some(d0)
+                idx += 1
+            }
+        }
+    }
+
+    // Scan remaining tokens in flexible order
+    let i = idx
+    while i < tokens.len() {
+        let tok = tokens[i].view_of()
+        if !has_time {
+            if parse_hms_token(tok) is .Some((h, mn, s)) {
+                hour = h
+                minute = mn
+                second = s
+                has_time = true
+                i += 1
+                continue
+            }
+        }
+        if !has_tz {
+            if parse_numeric_tz(tok) is .Some((neg, th, tm)) {
+                tz_before_gmt = neg
+                tz_hour = th
+                tz_minute = tm
+                has_tz = true
+                i += 1
+                continue
+            }
+            if has_time {
+                if named_tz_offset(tok) is .Some((neg, th, tm)) {
+                    tz_before_gmt = neg
+                    tz_hour = th
+                    tz_minute = tm
+                    has_tz = true
+                    i += 1
+                    continue
+                }
+            }
+        }
+        if month_opt is .None {
+            if month_from_name(tok) is .Some(m) {
+                month_opt = .Some(m)
+                i += 1
+                continue
+            }
+        }
+        if parse_u32_digits(tok) is .Some(num) {
+            if day_opt is .None {
+                day_opt = .Some(num)
+            } else if month_opt is .None && num >= 1u32 && num <= 12u32 {
+                month_opt = .Some(num.to_u8())
+            } else if year_opt is .None {
+                year_opt = .Some(num)
+            } else if !has_time && i + 2 < tokens.len() {
+                // Space-separated time fallback like "4 8 15 16 23 42"
+                if parse_u32_digits(tokens[i + 1].view_of()) is .Some(mn)
+                    && parse_u32_digits(tokens[i + 2].view_of()) is .Some(sc)
+                {
+                    if num <= 255u32 && mn <= 255u32 && sc <= 255u32 {
+                        hour = num.to_u8()
+                        minute = mn.to_u8()
+                        second = sc.to_u8()
+                        has_time = true
+                        i += 3
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    let .Some(day_u32) = day_opt else { return .None }
+    let .Some(month) = month_opt else { return .None }
+    let .Some(year_raw) = year_opt else { return .None }
+    if !has_time { return .None }
+
+    let full_y = expand_obs_year(year_raw)
+    if full_y > 65535u32 || day_u32 > 255u32 || month < 1u8 || month > 12u8 {
+        return .None
+    }
+    .Some(DateTime {
+        year: full_y.to_u16(),
+        month,
+        day: day_u32.to_u8(),
+        hour,
+        minute,
+        second,
+        tz_before_gmt,
+        tz_hour,
+        tz_minute,
+    })
+}
+
+/// Parses an RFC 5322 / 2822 / 822 date string into a [[DateTime]].
+pub fn DateTime.parse_rfc822(input: str) -> Option<DateTime> {
+    let b: [u8] = input
+    parse_date_bytes(b)
+}

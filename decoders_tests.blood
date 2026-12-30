@@ -1,0 +1,239 @@
+/// Tests for transfer encodings (Base64, Quoted-Printable), RFC 2047, charsets, and HTML codecs.
+namespace mail_parser
+
+priv fn as_bytes(s: str) -> [u8] {
+    s
+}
+
+priv fn vec_str(v: Vec<u8>) -> str {
+    let out = ""
+    push_utf8_lossy(mut out, v.view_of())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Base64 decoding
+// ---------------------------------------------------------------------------
+
+test "base64 basic and whitespace tolerant" {
+    let (d1, bad1) = decode_base64_checked(as_bytes("SGVsbG8sIFdvcmxkIQ=="))
+    assert !bad1
+    assert vec_str(d1) == "Hello, World!"
+
+    let (d2, bad2) = decode_base64_checked(as_bytes("  SGVs\r\nbG8s\n IFdv\tcmxkIQ== \r\n"))
+    assert !bad2
+    assert vec_str(d2) == "Hello, World!"
+
+    // Unpadded valid base64
+    let (d3, bad3) = decode_base64_checked(as_bytes("SGVsbG8"))
+    assert !bad3
+    assert vec_str(d3) == "Hello"
+
+    // Empty input
+    let (d4, bad4) = decode_base64_checked(as_bytes("   \r\n\t  "))
+    assert !bad4
+    assert d4.is_empty()
+}
+
+test "base64 malformed reports problem without panicking" {
+    // Stray invalid character inside payload
+    let (d1, bad1) = decode_base64_checked(as_bytes("AAEC*AwQF"))
+    assert bad1
+    assert d1 == [0u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+
+    // Trailing single base64 character (cannot form a full byte)
+    let (d2, bad2) = decode_base64_checked(as_bytes("SGVsbA"))
+    assert !bad2
+    assert vec_str(d2) == "Hell"
+
+    let (d3, bad3) = decode_base64_checked(as_bytes("A"))
+    assert bad3
+    assert d3.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Quoted-Printable decoding
+// ---------------------------------------------------------------------------
+
+test "quoted printable soft line breaks and hex" {
+    let input = "Ol=C3=A1, =\r\nmundo!\r\nSegunda linha =\ncom quebra =e2=98=ba e =3D igual."
+    let (decoded, bad) = decode_quoted_printable_checked(as_bytes(input))
+    assert !bad
+    assert vec_str(decoded) == "Olá, mundo!\r\nSegunda linha com quebra ☺ e = igual."
+
+    // Soft line break with trailing spaces/tabs before CRLF (RFC 2045 Section 6.7)
+    let input2 = "parte1=   \t\r\nparte2"
+    let (d2, bad2) = decode_quoted_printable_checked(as_bytes(input2))
+    assert !bad2
+    assert vec_str(d2) == "parte1parte2"
+}
+
+test "quoted printable malformed escapes" {
+    // Invalid hex passes through literally and marks malformed
+    let (d1, bad1) = decode_quoted_printable_checked(as_bytes("abc=ZZdef"))
+    assert bad1
+    assert vec_str(d1) == "abc=ZZdef"
+
+    // Lone trailing '=' at EOF is treated as truncated soft line break and flagged malformed
+    let (d2, bad2) = decode_quoted_printable_checked(as_bytes("abc="))
+    assert bad2
+    assert vec_str(d2) == "abc"
+}
+
+test "transfer encoding header parser" {
+    assert parse_transfer_encoding(as_bytes("base64")) == (.Base64, true)
+    assert parse_transfer_encoding(as_bytes("  BASE64 \r\n")) == (.Base64, true)
+    assert parse_transfer_encoding(as_bytes("Quoted-Printable")) == (.QuotedPrintable, true)
+    assert parse_transfer_encoding(as_bytes("7bit")) == (.None, true)
+    assert parse_transfer_encoding(as_bytes("8BIT")) == (.None, true)
+    assert parse_transfer_encoding(as_bytes("binary")) == (.None, true)
+    let (enc, known) = parse_transfer_encoding(as_bytes("x-uuencode"))
+    assert enc == .None && !known
+}
+
+// ---------------------------------------------------------------------------
+// RFC 2047 encoded-words
+// ---------------------------------------------------------------------------
+
+test "rfc2047 base64 and q encoding pt-br" {
+    // Q-encoding with underscores -> spaces and PT-BR accents
+    let q = "=?UTF-8?Q?Confirma=C3=A7=C3=A3o_de_Pedido_-_N=C2=BA_1234?="
+    assert decode_rfc2047_str(q) == "Confirmação de Pedido - Nº 1234"
+
+    // B-encoding mixed with ASCII and emoji
+    let b = "Why not both importing AND exporting? =?utf-8?b?4pi6?="
+    assert decode_rfc2047_str(b) == "Why not both importing AND exporting? ☺"
+
+    // Language tag per RFC 2231 (*pt-br)
+    let lang = "=?UTF-8*pt-br?Q?C=C3=B3digo_de_verifica=C3=A7=C3=A3o?="
+    assert decode_rfc2047_str(lang) == "Código de verificação"
+}
+
+test "rfc2047 adjacent concatenation and split multibyte utf8" {
+    // Adjacent encoded-words drop intervening whitespace (RFC 2047 Section 6.2)
+    let adj = "=?UTF-8?Q?Ol=C3=A1?=   \r\n\t =?UTF-8?Q?_Mundo?="
+    assert decode_rfc2047_str(adj) == "Olá Mundo"
+
+    // Multi-byte UTF-8 character split across two adjacent encoded-words (same charset)
+    let split_utf8 = "=?utf-8?q?caf=C3?= =?UTF-8?q?=A9?="
+    assert decode_rfc2047_str(split_utf8) == "café"
+
+    // Intervening non-whitespace text is preserved
+    let mixed = "=?UTF-8?Q?Jo=C3=A3o?= e =?ISO-8859-1?Q?Jos=E9?="
+    assert decode_rfc2047_str(mixed) == "João e José"
+
+    // Malformed encoded-word stays literal without crashing
+    let broken = "Prefix =?utf-8?X?nope?= =?utf-8?q?unterminated"
+    assert decode_rfc2047_str(broken) == "Prefix =?utf-8?X?nope?= =?utf-8?q?unterminated"
+}
+
+// ---------------------------------------------------------------------------
+// Charset decoding
+// ---------------------------------------------------------------------------
+
+test "charset label lookup and aliases" {
+    assert Charset.from_label_str("utf-8") == .Some(.Utf8)
+    assert Charset.from_label_str("UTF8") == .Some(.Utf8)
+    assert Charset.from_label_str("us-ascii") == .Some(.Windows1252)
+    assert Charset.from_label_str("ISO-8859-1") == .Some(.Windows1252)
+    assert Charset.from_label_str("latin1") == .Some(.Windows1252)
+    assert Charset.from_label_str("windows-1252") == .Some(.Windows1252)
+    assert Charset.from_label_str("iso-8859-15") == .Some(.Iso8859_15)
+    assert Charset.from_label_str("utf-16") == .Some(.Utf16)
+    assert Charset.from_label_str("utf-16le") == .Some(.Utf16Le)
+    assert Charset.from_label_str("utf-16be") == .Some(.Utf16Be)
+    assert Charset.from_label_str("utf-7") == .Some(.Utf7)
+    assert Charset.from_label_str("koi8-r") == .Some(.Koi8R)
+    assert Charset.from_label_str("nonexistent-charset") == .None
+}
+
+test "charset windows1252 latin1 and iso8859_15" {
+    // Windows-1252: 0x80 = Euro, 0x93/0x94 = curly quotes, 0xE7 = c-cedilla, 0xE3 = a-tilde
+    let win_bytes: Vec<u8> = [0x80u8, ' ', 0x93u8, 'a', 0xE7u8, 0xE3u8, 'o', 0x94u8]
+    let (w_text, w_bad) = Charset.Windows1252.decode_checked(win_bytes.view_of())
+    assert !w_bad
+    assert w_text == "€ “ação”"
+
+    // ISO-8859-15: 0xA4 = Euro, 0xA6 = S-caron, 0xBC = OE, 0xBD = oe
+    let iso15: Vec<u8> = [0xA4u8, ' ', 0xA6u8, 0xBCu8, 0xBDu8]
+    let (i15_text, i15_bad) = Charset.Iso8859_15.decode_checked(iso15.view_of())
+    assert !i15_bad
+    assert i15_text == "€ ŠŒœ"
+}
+
+test "charset utf16 le be bom and surrogate pairs" {
+    // UTF-16LE with BOM: "Olá ☺" + U+1D50B (surrogate pair D835 DD0B)
+    // O(004F) l(006C) á(00E1) ' '(0020) ☺(263A) ℌ(210C) 𝔢(D835 DD22)
+    let le_bom: Vec<u8> = [
+        0xFFu8, 0xFEu8,
+        0x4Fu8, 0x00u8,
+        0x6Cu8, 0x00u8,
+        0xE1u8, 0x00u8,
+        0x20u8, 0x00u8,
+        0x3Au8, 0x26u8,
+        0x35u8, 0xD8u8, 0x22u8, 0xDDu8,
+    ]
+    let (t_le, bad_le) = Charset.Utf16.decode_checked(le_bom.view_of())
+    assert !bad_le
+    assert t_le == "Olá ☺𝔢"
+
+    // UTF-16BE with BOM: "Café"
+    let be_bom: Vec<u8> = [
+        0xFEu8, 0xFFu8,
+        0x00u8, 0x43u8,
+        0x00u8, 0x61u8,
+        0x00u8, 0x66u8,
+        0x00u8, 0xE9u8,
+    ]
+    let (t_be, bad_be) = Charset.Utf16.decode_checked(be_bom.view_of())
+    assert !bad_be
+    assert t_be == "Café"
+
+    // Odd trailing byte in UTF-16LE reports malformed and emits replacement
+    let odd: Vec<u8> = [0x41u8, 0x00u8, 0x42u8]
+    let (t_odd, bad_odd) = Charset.Utf16Le.decode_checked(odd.view_of())
+    assert bad_odd
+    assert t_odd == "A\u{FFFD}"
+}
+
+test "charset utf8 lossy and utf7 and koi8r" {
+    // Valid UTF-8
+    let (u_ok, bad_ok) = Charset.Utf8.decode_checked(as_bytes("Atenção: R$ 100,00 ☺"))
+    assert !bad_ok
+    assert u_ok == "Atenção: R$ 100,00 ☺"
+
+    // Invalid UTF-8 byte sequence produces U+FFFD and flags malformed
+    let bad_utf8: Vec<u8> = ['A', 0xFFu8, 'B']
+    let (u_bad, is_bad) = Charset.Utf8.decode_checked(bad_utf8.view_of())
+    assert is_bad
+    assert u_bad == "A\u{FFFD}B"
+
+    // UTF-7: "Hi Mom -☺-!" = "Hi Mom -+Jjo--!" and "+-" -> "+"
+    let (u7, bad7) = Charset.Utf7.decode_checked(as_bytes("Hi Mom -+Jjo--! 2+-2"))
+    assert !bad7
+    assert u7 == "Hi Mom -☺-! 2+2"
+
+    // KOI8-R: 0xF0 0xD2 0xC9 0xD7 0xC5 0xD4 = "Привет"
+    let koi: Vec<u8> = [0xF0u8, 0xD2u8, 0xC9u8, 0xD7u8, 0xC5u8, 0xD4u8]
+    let (tk, bk) = Charset.Koi8R.decode_checked(koi.view_of())
+    assert !bk
+    assert tk == "Привет"
+}
+
+// ---------------------------------------------------------------------------
+// HTML <-> Plain text conversion
+// ---------------------------------------------------------------------------
+
+test "html to text entities comments style and script stripping" {
+    let html = "<html><head><title>Hidden</title><style>p { color: red; }</style></head>"
+    html.push("<body><!-- comment --><script>alert(1)</script>")
+    html.push("<p>Ol&aacute;, &ldquo;exporting&rdquo; &amp; &#x263A; &#8364; &#128;</p>")
+    html.push("<p>Linha 2<br/>Linha 3</p></body></html>")
+    let txt = html_to_text(html)
+    assert txt == "Olá, “exporting” & ☺ € €\nLinha 2\nLinha 3\n"
+}
+
+test "text to html escaping" {
+    let h = text_to_html("a < b & \"c\" > d\nlinha 2")
+    assert h == "<html><body>a &lt; b &amp; \"c\" &gt; d<br/>linha 2</body></html>"
+}
