@@ -510,3 +510,55 @@ test "v0.2.2 swar header classification clean address fast path and fallback" {
     assert HeaderName.from_str("Reply-To") == .ReplyTo
     assert HeaderName.from_str("X-Mailer") == .XMailer
 }
+
+test "v0.2.3 canonical date addr lut single param ct msgid and received into" {
+    // 1. Zero-loop canonical RFC 5322 date fast path (leading space, CRLF, LF, EOF) + 1-digit day fallback
+    let d_crlf = DateTime.parse_rfc822(" Mon, 01 Jan 2026 00:00:00 +0000\r\n")
+    assert d_crlf == .Some(DateTime { year: 2026u16, month: 1u8, day: 1u8, hour: 0u8, minute: 0u8, second: 0u8, tz_before_gmt: false, tz_hour: 0u8, tz_minute: 0u8 })
+    let d_lf = DateTime.parse_rfc822("Thu, 31 Dec 2026 23:59:59 -1130\n")
+    assert d_lf == .Some(DateTime { year: 2026u16, month: 12u8, day: 31u8, hour: 23u8, minute: 59u8, second: 59u8, tz_before_gmt: true, tz_hour: 11u8, tz_minute: 30u8 })
+    let d_1d = DateTime.parse_rfc822(" Mon, 5 Feb 2026 09:43:37 -0300\r\n")
+    assert d_1d == .Some(DateTime { year: 2026u16, month: 2u8, day: 5u8, hour: 9u8, minute: 43u8, second: 37u8, tz_before_gmt: true, tz_hour: 3u8, tz_minute: 0u8 })
+    let .Some(d_inv) = DateTime.parse_rfc822(" Mon, 22 Feb 2026 25:43:37 -0300\r\n") else { assert false; return }
+    assert !d_inv.is_valid()
+    assert DateTime.parse_rfc822(" Mon, 22 Xxx 2026 09:43:37 -0300\r\n") is .None
+
+    // 2. ADDR_UNQUOTED_LUT: UTF-8 unquoted name, RFC 2047, bare, trailing '>' fallback
+    let al = parse_address_list(" João Silva <joao@example.com>, =?UTF-8?Q?Jos=C3=A9?= <jose@example.com>, bare@example.org ")
+    let mbs = al.mailboxes()
+    assert mbs.len() == 3
+    assert mbs[0].name == .Some("João Silva") && mbs[0].address == .Some("joao@example.com")
+    assert mbs[1].name == .Some("José") && mbs[1].address == .Some("jose@example.com")
+    assert mbs[2].name is .None && mbs[2].address == .Some("bare@example.org")
+
+    // 3. Single-param Content-Type/Content-Disposition fast path vs multi-param / escaped / RFC 2231 / RFC 2047 fallbacks
+    let .Some(ct1) = parse_content_type(" multipart/mixed; boundary=\"bnd_clean_1\"\r\n") else { assert false; return }
+    assert ct1.ctype == "multipart" && ct1.subtype == .Some("mixed") && ct1.boundary() == .Some("bnd_clean_1")
+    let .Some(ct2) = parse_content_type(" application/pdf; name=\"nota.pdf\"\n") else { assert false; return }
+    assert ct2.ctype == "application" && ct2.subtype == .Some("pdf") && ct2.name() == .Some("nota.pdf")
+    let .Some(ct3) = parse_content_type(" attachment; filename=\"a.pdf\"\r\n") else { assert false; return }
+    assert ct3.ctype == "attachment" && ct3.subtype is .None && ct3.param("filename") == .Some("a.pdf")
+    let .Some(ct4) = parse_content_type(" text/plain; charset=utf-8\r\n") else { assert false; return }
+    assert ct4.charset() == .Some("utf-8")
+    let .Some(ct_multi) = parse_content_type(" text/plain; charset=\"utf-8\"; format=\"flowed\"\r\n") else { assert false; return }
+    assert ct_multi.charset() == .Some("utf-8") && ct_multi.param("format") == .Some("flowed")
+    let .Some(ct_esc) = parse_content_type(" application/pdf; name=\"a\\\"b.pdf\"\r\n") else { assert false; return }
+    assert ct_esc.name() == .Some("a\"b.pdf")
+    let .Some(ct_2231) = parse_content_type(" attachment; filename*=utf-8''ol%C3%A1.pdf\r\n") else { assert false; return }
+    assert ct_2231.param("filename") == .Some("olá.pdf")
+
+    // 4. Canonical single Message-ID fast path vs multi-ID / comment / bare fallbacks
+    assert parse_message_ids(" <canonical-1@example.com>\r\n") == ["canonical-1@example.com"]
+    assert parse_message_ids("<canonical-2@example.com>\n") == ["canonical-2@example.com"]
+    assert parse_message_ids(" <a@x.example> <b@y.example>\r\n") == ["a@x.example", "b@y.example"]
+    assert parse_message_ids(" (comment) <c@z.example>\r\n") == ["c@z.example"]
+    assert parse_message_ids(" bare-id@example.org ") == ["bare-id@example.org"]
+
+    // 5. parse_received_into: SWAR TLS 1.3 cipher suites, non-SWAR cipher, IPv6 guard, REC_CHAR_LUT quote fallback
+    let .Some(rc1) = parse_received(" from h1.example ([192.0.2.55]) by mx.example with ESMTPS id id1 (version=TLS1_3 cipher=TLS_AES_128_GCM_SHA256); Mon, 01 Jan 2026 00:00:00 +0000") else { assert false; return }
+    assert rc1.from_ip == .Some("192.0.2.55") && rc1.tls_version == .Some(.TlsV1_3) && rc1.tls_cipher == .Some("TLS_AES_128_GCM_SHA256")
+    let .Some(rc2) = parse_received(" from h2.example ([IPv6:2001:db8::1]) by mx.example with ESMTPS id id2 (version=TLS1_3 cipher=TLS_CHACHA20_POLY1305_SHA256); Mon, 01 Jan 2026 00:00:00 +0000") else { assert false; return }
+    assert rc2.from_ip == .Some("2001:db8::1") && rc2.tls_cipher == .Some("TLS_CHACHA20_POLY1305_SHA256")
+    let .Some(rc3) = parse_received(" from h3.example ([ipv6:2001:db8::2]) by mx.example with ESMTPS id id3 (version=TLS1_2 cipher=ECDHE-RSA-AES128-GCM-SHA256); Mon, 01 Jan 2026 00:00:00 +0000") else { assert false; return }
+    assert rc3.from_ip == .Some("2001:db8::2") && rc3.tls_version == .Some(.TlsV1_2) && rc3.tls_cipher == .Some("ECDHE-RSA-AES128-GCM-SHA256")
+}

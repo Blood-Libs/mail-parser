@@ -465,3 +465,65 @@ test "v0.2.2 rfc2047 stack decoders trailing plain text and legacy charsets" {
     assert decode_rfc2047_str("=?ISO-8859-1?Q?Jos=E9?= =?Windows-1252?Q?_=80_100?= =?UTF-8?Q?_a=C3=A7=C3=A3o?=")
         == "José € 100 ação"
 }
+
+test "v0.2.3 pure u8x32 pmaddwd base64 speculative rollback u8x32 qp and rfc2047 swar" {
+    // 1. Pure-u8x32 + i16x16.madd 76-col CRLF/LF Base64 covering 0/62/63 boundaries across blocks 0, 1, and overlapping block 2 (+44)
+    let b76_a = "AAAA////++++Az090123wxyzAAAA////++++Az090123wxyzAAAA////++++Az090123wxyz////"
+    assert b76_a.len() == 76
+    let (da_crlf, ba_crlf) = decode_base64_checked(as_bytes("${b76_a}\r\n${b76_a}\r\n////\r\n"))
+    let (da_lf, ba_lf) = decode_base64_checked(as_bytes("${b76_a}\n${b76_a}\n////\n"))
+    assert !ba_crlf && !ba_lf && da_crlf == da_lf && da_crlf.len() == 57 * 2 + 3
+    // Block 0: AAAA -> 00 00 00, //// -> FF FF FF, ++++ -> FB EF BE
+    assert da_crlf[0] == 0x00u8 && da_crlf[1] == 0x00u8 && da_crlf[2] == 0x00u8
+    assert da_crlf[3] == 0xFFu8 && da_crlf[4] == 0xFFu8 && da_crlf[5] == 0xFFu8
+    assert da_crlf[6] == 0xFBu8 && da_crlf[7] == 0xEFu8 && da_crlf[8] == 0xBEu8
+    // Block 2 overlapping high 16B (+44..+76 -> decoded 45..57): ends with "////" -> FF FF FF
+    assert da_crlf[54] == 0xFFu8 && da_crlf[55] == 0xFFu8 && da_crlf[56] == 0xFFu8
+    // Second line start and final line "////"
+    assert da_crlf[57] == 0x00u8 && da_crlf[60] == 0xFFu8
+    assert da_crlf[114] == 0xFFu8 && da_crlf[115] == 0xFFu8 && da_crlf[116] == 0xFFu8
+
+    // 2. Speculative store rollback: valid line 1 + line 2 failing in block 2 (offset 70), block 1 (offset 35), block 0 (offset 5)
+    let good76 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0"
+    let bad_blk2 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ej!xMjM0"
+    let (rb2, is_bad2) = decode_base64_checked(as_bytes("${good76}\r\n${bad_blk2}\r\n"))
+    assert is_bad2 && rb2.len() == 57 + 56
+    assert rb2[0] == 'A' && rb2[56] == '4' && rb2[57] == 'A' && rb2[107] == 'y'
+
+    let bad_blk1 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVp!YmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0"
+    let (rb1, is_bad1) = decode_base64_checked(as_bytes("${bad_blk1}\r\n"))
+    assert is_bad1 && rb1.len() == 56 && rb1[0] == 'A' && rb1[23] == 'X'
+
+    // 3. Exact 16-byte SIMD tail (i16x8.madd)
+    let (d16, b16) = decode_base64_checked(as_bytes("////++++ABCDwxyz"))
+    assert !b16 && d16.len() == 12
+    assert d16[0] == 0xFFu8 && d16[3] == 0xFBu8 && d16[6] == 0x00u8 && d16[7] == 0x10u8 && d16[8] == 0x83u8
+
+    // 4. u8x32 QP with inline =XX / =\r\n clusters across all 32 lane offsets + u8x16 tail + scalar tail
+    for pad in 0..32 {
+        let s = ""
+        for _ in 0..pad { s.push("a") }
+        s.push("=C3=A7=C3=A3o=\r\n0123456789abcdef0123456789abcdef=3Dtail=21")
+        let (dec, bad) = decode_quoted_printable_checked(as_bytes(s))
+        assert !bad
+        let exp = ""
+        for _ in 0..pad { exp.push("a") }
+        exp.push("ção0123456789abcdef0123456789abcdef=tail!")
+        assert vec_str(dec) == exp
+    }
+    // u8x16 tail (20B) + <16B scalar tail + malformed =ZZ inside u8x32 lane
+    let (qt16, qb16) = decode_quoted_printable_checked(as_bytes("0123456789abcd=3D1234"))
+    assert !qb16 && vec_str(qt16) == "0123456789abcd=1234"
+    let (qt_bad, qb_bad) = decode_quoted_printable_checked(as_bytes("0123456789abcdef0123456789abcdef=ZZ=\t\r\nOK="))
+    assert qb_bad && vec_str(qt_bad) == "0123456789abcdef0123456789abcdef=ZZOK"
+
+    // 5. RFC 2047 SWAR =?utf-8? (case-insensitive) + 48B vs 128B vs >128B stack/heap decoders + multi-word fast-merge
+    assert decode_rfc2047_str("=?utf-8?q?Ol=C3=A1_48B?=") == "Olá 48B"
+    assert decode_rfc2047_str("=?UtF-8?b?T2zDoSA0OEI=?=") == "Olá 48B"
+    assert decode_rfc2047_str("=?UtF-8?B?W0xvdGUgIzFdIA==?= =?utf-8?Q?A=C3=A7=C3=A3o?=") == "[Lote #1] Ação"
+    // > 48B decoded (hits 128B stack decoder)
+    let q60 = "=?UTF-8?Q?0123456789_0123456789_0123456789_0123456789_0123456789_a=C3=A7=C3=A3o?="
+    assert decode_rfc2047_str(q60) == "0123456789 0123456789 0123456789 0123456789 0123456789 ação"
+    let b60 = "=?utf-8?B?MDEyMzQ1Njc4OSAwMTIzNDU2Nzg5IDAxMjM0NTY3ODkgMDEyMzQ1Njc4OSAwMTIzNDU2Nzg5IGHDp8Ojbw==?="
+    assert decode_rfc2047_str(b60) == "0123456789 0123456789 0123456789 0123456789 0123456789 ação"
+}

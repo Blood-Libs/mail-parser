@@ -573,6 +573,60 @@ priv fn parse_hms_token(tok: [u8]) -> Option<(u8, u8, u8)> {
 @overflow(wrap)
 priv fn parse_date_bytes_bounded(raw: [u8]) -> Option<DateTime> {
     let lim = raw.len()
+    // Zero-loop straight-line fast path for canonical `[ ]Dow, DD Mon YYYY HH:MM:SS ±HHMM[\r\n|\n]`
+    let p: u64 = if lim > 0 && raw[0] == ' ' { 1 } else { 0 }
+    if p + 31 <= lim
+        && raw[p + 3] == ','
+        && raw[p + 4] == ' '
+        && raw[p + 7] == ' '
+        && raw[p + 11] == ' '
+        && raw[p + 16] == ' '
+        && raw[p + 19] == ':'
+        && raw[p + 22] == ':'
+        && raw[p + 25] == ' '
+        && (p + 31 == lim
+            || (p + 33 == lim && raw[p + 31] == '\r' && raw[p + 32] == '\n')
+            || (p + 32 == lim && raw[p + 31] == '\n'))
+    {
+        let sign = raw[p + 26]
+        if (sign == '+' || sign == '-') && is_dow_3bytes(raw[p], raw[p + 1], raw[p + 2]) {
+            let mon = month_from_3bytes(raw[p + 8], raw[p + 9], raw[p + 10])
+            let d0 = raw[p + 5] - '0'
+            let d1 = raw[p + 6] - '0'
+            let y0 = raw[p + 12] - '0'
+            let y1 = raw[p + 13] - '0'
+            let y2 = raw[p + 14] - '0'
+            let y3 = raw[p + 15] - '0'
+            let h0 = raw[p + 17] - '0'
+            let h1 = raw[p + 18] - '0'
+            let m0 = raw[p + 20] - '0'
+            let m1 = raw[p + 21] - '0'
+            let s0 = raw[p + 23] - '0'
+            let s1 = raw[p + 24] - '0'
+            let z0 = raw[p + 27] - '0'
+            let z1 = raw[p + 28] - '0'
+            let z2 = raw[p + 29] - '0'
+            let z3 = raw[p + 30] - '0'
+            if mon != 0u8
+                && d0 <= 9u8 && d1 <= 9u8
+                && y0 >= 1u8 && y0 <= 9u8 && y1 <= 9u8 && y2 <= 9u8 && y3 <= 9u8
+                && h0 <= 9u8 && h1 <= 9u8 && m0 <= 9u8 && m1 <= 9u8 && s0 <= 9u8 && s1 <= 9u8
+                && z0 <= 9u8 && z1 <= 9u8 && z2 <= 9u8 && z3 <= 9u8
+            {
+                return .Some(DateTime {
+                    year: y0.to_u16() * 1000u16 + y1.to_u16() * 100u16 + y2.to_u16() * 10u16 + y3.to_u16(),
+                    month: mon,
+                    day: d0 * 10u8 + d1,
+                    hour: h0 * 10u8 + h1,
+                    minute: m0 * 10u8 + m1,
+                    second: s0 * 10u8 + s1,
+                    tz_before_gmt: sign == '-',
+                    tz_hour: (z0 * 10u8 + z1) % 24u8,
+                    tz_minute: (z2 * 10u8 + z3) % 60u8,
+                })
+            }
+        }
+    }
     let i: u64 = 0
     while i < lim && is_ascii_ws(raw[i]) { i += 1 }
     // Optional `Dow, `

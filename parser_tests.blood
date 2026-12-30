@@ -903,3 +903,74 @@ test "v0.2.2 simd boundary false positives alignment canonical ct and root cache
     assert nested.to() is .None
     assert nested.date() is .None
 }
+
+test "v0.2.3 128b boundary offsets fused swar headers canonical ct tags and malformed utf8" {
+    // 1. 128-byte (4x u8x32) find_nl_dash_dash boundary alignment across offsets 0..130 + false "--" and EOF close
+    let offsets: [u64; 11] = [0, 31, 32, 63, 64, 95, 96, 127, 128, 129, 130]
+    for off in offsets {
+        let body = ""
+        for _ in 0..off { body.push("x") }
+        body.push(" mid--dash\r\n--b128_fake\r\ntail")
+        let raw = cat([
+            "Content-Type: multipart/mixed; boundary=\"b128\"\r\n\r\n",
+            "--b128\r\n",
+            "Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n",
+            body.clone(),
+            "\r\n--b128--",
+        ])
+        let m = expect_some(move parse_str(raw), "b128 off")?
+        assert m.body_text() == .Some(body)
+        assert !m.root_part().flags.contains(FLAG_UNTERMINATED)
+    }
+
+    // 2. All 8 canonical text CT tags + fused 11-header SWAR dispatch + custom with_header override
+    let raw_all = cat([
+        "Received: from edge.example ([198.51.100.9]) by mx.example with ESMTPS id r1 (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384); Tue, 29 Dec 2026 12:00:00 +0000\r\n",
+        "From: \"Alice\" <alice@example.com>\r\n",
+        "To: \"Bob\" <bob@example.com>\r\n",
+        "Subject: Fused SWAR\r\n",
+        "Date: Tue, 29 Dec 2026 12:00:00 +0000\r\n",
+        "Message-ID: <swar-1@example.com>\r\n",
+        "X-Mailer: BloodMailer 0.2.3\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"ct8\"\r\n\r\n",
+        "--ct8\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n\r\np1\r\n",
+        "--ct8\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\n\r\np2\r\n",
+        "--ct8\r\nContent-Type: text/plain; charset=utf-8\r\n\r\np3\r\n",
+        "--ct8\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\np4\r\n",
+        "--ct8\r\nContent-Type: text/html; charset=\"utf-8\"\r\n\r\n<p>h1</p>\r\n",
+        "--ct8\r\nContent-Type: text/html; charset=\"UTF-8\"\r\n\r\n<p>h2</p>\r\n",
+        "--ct8\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>h3</p>\r\n",
+        "--ct8\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n<p>h4</p>\r\n",
+        "--ct8--   \r\n",
+    ])
+    let m_all = expect_some(move parse_str(raw_all), "raw_all")?
+    assert m_all.subject() == .Some("Fused SWAR")
+    assert m_all.message_id() == .Some("swar-1@example.com")
+    assert m_all.mime_version() == .Some("1.0")
+    assert expect_some(move m_all.header("X-Mailer"), "xmailer")?.value.as_text() == .Some("BloodMailer 0.2.3")
+    assert expect_some(move m_all.received(), "rec")?.tls_cipher == .Some("TLS_AES_256_GCM_SHA384")
+    assert m_all.text_body_count() == 8 && m_all.html_body_count() == 8
+    assert m_all.body_text_at(0) == .Some("p1") && m_all.body_text_at(3) == .Some("p4")
+    assert m_all.body_html_at(4) == .Some("<p>h1</p>") && m_all.body_html_at(7) == .Some("<p>h4</p>")
+
+    // Custom header override must bypass fused canonical Subject dispatch
+    let custom_p = MessageParser.new().with_header("Subject", .Raw)
+    let raw_ovr = "Subject: =?UTF-8?Q?A=C3=A7=C3=A3o?=\r\n\r\nbody"
+    let m_ovr = expect_some(move custom_p.parse(as_bytes(raw_ovr)), "m_ovr")?
+    assert m_ovr.subject() == .Some("=?UTF-8?Q?A=C3=A7=C3=A3o?=")
+
+    // 3. Malformed UTF-8 bytes in headers (slice_known_utf8 src_valid=false fallback -> U+FFFD, zero traps)
+    let bad_utf8: Vec<u8> = [
+        'S', 'u', 'b', 'j', 'e', 'c', 't', ':', ' ', 'O', 'K', ' ', 0xFFu8, ' ', 0xC3u8, ' ', 0xF0u8, 0x90u8, 0x80u8, '\r', '\n',
+        'F', 'r', 'o', 'm', ':', ' ', 'A', 0xFFu8, ' ', '<', 'u', '@', 'e', '.', 'c', 'o', 'm', '>', '\r', '\n',
+        'M', 'e', 's', 's', 'a', 'g', 'e', '-', 'I', 'D', ':', ' ', '<', 'i', 'd', '@', 'e', '.', 'c', 'o', 'm', '>', '\r', '\n',
+        '\r', '\n',
+        'H', 'i',
+    ]
+    let m_bad = expect_some(move parse(bad_utf8.view_of()), "m_bad")?
+    let sb = expect_some(move m_bad.subject(), "sb")?
+    assert str_contains(sb, "OK ") && str_contains(sb, "\u{FFFD}")
+    assert m_bad.message_id() == .Some("id@e.com")
+    assert m_bad.body_text() == .Some("Hi")
+}

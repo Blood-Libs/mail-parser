@@ -2,6 +2,27 @@
 
 All notable changes to `mail_parser` are documented in this file.
 
+## [0.2.3] - 2026-12-30
+
+### Performance
+- **Pure-`u8x32` + `i16x16.madd`/`i16x8.madd` SIMD Base64 decoder (`transfer.blood`):**
+  - Replaced per-block `[0u8; 32]` zero-initialized scratch arrays with a single hoisted scratch buffer and `std.simd.i16x16.madd` (`vpmaddwd` / WASM `i32x4.dot_i16x8_s`) + `std.simd.i16x8.madd` bit-packing.
+  - Upgraded 76-column CRLF/LF MIME line loops to pure `u8x32` (`i`, `i+32`, overlapping `i+44` writing high 16B at `w+45`), checked `\r\n` via `load_u16_le == 0x0A0Du16`, replaced cross-shard `boolx32.any()` with `.bitmask() != 0u32`, moved `u8x16` tail constants into the tail branch, and added speculative per-block stores to eliminate AVX2 YMM register spills (`0` loop bounds checks across all Base64 SIMD + tail paths).
+- **Upgraded `u8x32` SIMD Quoted-Printable decoder & RFC 2047 SWAR fast paths (`transfer.blood`):**
+  - Upgraded `decode_quoted_printable_checked` main loop from `u8x16` to `u8x32` with inline `=XX` / `=\r\n` cluster decoding inside the SIMD hot loop, plus `u8x16` and scalar tails (`0` bounds traps).
+  - Replaced 7-byte `=?utf-8?` scanning in `scan_encoded_word_at` with a single SWAR `load_u64_le` check, carried `is_utf8: bool` on `EncodedWordSpan` to skip charset resolution on multi-word UTF-8 headers, added 48-byte stack decoders (`decode_ew_b64_stack48` / `decode_ew_q_stack48`) for short display names, and marked hot RFC 2047/encoding helpers `@inline(always)`.
+- **128-byte single-bitmask MIME boundary scanner & fused SWAR header dispatch (`parser.blood`):**
+  - Upgraded `find_nl_dash_dash` to a 128-byte (`4x u8x32`) outer loop gated on a single combined `((c0 | c1) | (c2 | c3)).bitmask() != 0u32` (`0` bounds traps), added fast inline `\r\n`/`\n` advance in `delimiter_at_line_after_dd`, and replaced cross-shard `match_canonical_text_ct` (`sret`) with inline SWAR `match_canonical_text_ct_tag` + `apply_canonical_text_ct_tag` reusing CoW `ContentType`.
+  - Inlined 32B/64B field-end scanning and fused inline SWAR dispatch for the 11 canonical RFC-cased hot headers (`Content-Type`, `MIME-Version`, `Content-Transfer-Encoding`, `Content-Disposition`, `From`, `Date`, `To`, `Received`, `X-Mailer`, `Subject`, `Message-ID`) directly in `parse_header_block`, eliminating cross-shard `classify_header_name_trimmed` `sret` copies, 312-byte intermediate `HeaderValue` copies, and spurious `str` retains; factored cold `.Empty` paths into `@cold push_empty_header`.
+- **Zero-revalidation UTF-8 slicing, zero-loop Date, address LUT, single-param `Content-Type`, canonical `Message-ID`, and in-place `Received` (`types.blood`, `datetime.blood`, `headers.blood`, `charset.blood`):**
+  - Added `@inline(always) slice_known_utf8` emitting `str_slice_v2(..., i1 false)` without redundant UTF-8 re-validation when the message input is already validated UTF-8.
+  - Added a straight-line zero-loop fast path in `parse_date_bytes_bounded` for canonical RFC 5322 dates (`0` bounds traps).
+  - Added a 256-byte `ADDR_UNQUOTED_LUT` in `parse_address_list_bounded_utf8` (`0` bounds traps), a clean single-parameter fast path in `parse_content_type_bounded_utf8`, a canonical `<id@host>` fast path in `parse_message_ids_bounded_utf8`, and `parse_received_into` (in-place struct writes eliminating 312-byte `Option<Received>` `sret`, folded `'"'` into `REC_CHAR_LUT`, in-pass KV skip, SWAR TLS 1.3 cipher matching, and guarded `ipv6:` prefix check).
+  - Marked hot `HeaderValue`, `MessagePart`, `Message`, and `Charset` accessors `@inline(always)`; raised BIR loop bounds-check proof rate from `86.1%` (`2037/2363`) to `91.5%` (`2478/2712`).
+
+### Testing
+- Added `v0.2.3` regression tests covering pure-`u8x32`/`pmaddwd` 76-col CRLF/LF Base64 + speculative rollback on malformed blocks + 16B tail, `u8x32` QP across all 32 lane offsets + tails + malformed escapes, RFC 2047 SWAR `=?utf-8?` + 48B/128B decoders, zero-loop canonical dates, `ADDR_UNQUOTED_LUT`, single-param vs fallback `Content-Type`, canonical vs multi `Message-ID`, in-place `Received` with SWAR TLS 1.3 ciphers and IPv6, 128-byte boundary alignment across offsets `0..130`, all 8 canonical text `Content-Type` tags, custom `with_header` overrides, and malformed UTF-8 headers.
+
 ## [0.2.2] - 2026-12-30
 
 ### Performance

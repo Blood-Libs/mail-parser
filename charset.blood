@@ -953,6 +953,7 @@ pub fn Charset.decode_checked(cs: Charset, bytes: [u8]) -> (str, bool) {
 }
 
 /// Zero-copy UTF-8 / pure-ASCII transfer from an owned `Vec<u8>` to `str`.
+@inline(always)
 priv fn decode_vec_lossy(cs: Charset, move bytes: Vec<u8>) -> str {
     if bytes.is_empty() { return "" }
     if cs is .Utf8 {

@@ -387,8 +387,30 @@ priv fn is_bare_ws(b: u8) -> bool {
 }
 
 @overflow(wrap)
-priv fn parse_message_ids_bounded(raw: [u8]) -> Vec<str> {
+priv fn parse_message_ids_bounded_utf8(raw: [u8], src_str: str, src_valid: bool) -> Vec<str> {
     let lim = raw.len()
+    // Straight-line fast path for canonical single `[ ]<id@host>[\r\n|\n]`
+    let p: u64 = if lim > 0 && raw[0] == ' ' { 1 } else { 0 }
+    if p + 3 <= lim && raw[p] == '<' {
+        let end = if lim >= 2 && raw[lim - 1] == '\n' && raw[lim - 2] == '\r' {
+            lim - 2
+        } else if lim >= 1 && raw[lim - 1] == '\n' {
+            lim - 1
+        } else {
+            lim
+        }
+        if end > p + 2 && raw[end - 1] == '>' {
+            let s = p + 1
+            let e = end - 1
+            if !is_id_ws(raw[s]) && !is_id_ws(raw[e - 1])
+                && std.bytes.find_byte(raw, s, e, '>') == e
+            {
+                let out: Vec<str> = Vec.with_capacity(1)
+                out.push(slice_known_utf8(raw, src_str, src_valid, s, e))
+                return out
+            }
+        }
+    }
     let lt = std.bytes.find_byte(raw, 0, lim, '<')
     if lt < lim {
         let out: Vec<str> = Vec.with_capacity(1)
@@ -401,7 +423,7 @@ priv fn parse_message_ids_bounded(raw: [u8]) -> Vec<str> {
             while s < e && is_id_ws(raw[s]) { s += 1 }
             while e > s && is_id_ws(raw[e - 1]) { e -= 1 }
             if s < e {
-                out.push(from_utf8_lossy(raw[s..e]))
+                out.push(slice_known_utf8(raw, src_str, src_valid, s, e))
             }
             i = std.bytes.find_byte(raw, gt + 1, lim, '<')
         }
@@ -420,10 +442,15 @@ priv fn parse_message_ids_bounded(raw: [u8]) -> Vec<str> {
         while cut < e && raw[cut] != '<' && raw[cut] != '>' { cut += 1 }
         while cut > s && is_bare_ws(raw[cut - 1]) { cut -= 1 }
         if s < cut {
-            out.push(from_utf8_lossy(raw[s..cut]))
+            out.push(slice_known_utf8(raw, src_str, src_valid, s, cut))
         }
     }
     out
+}
+
+@inline(always)
+priv fn parse_message_ids_bounded(raw: [u8]) -> Vec<str> {
+    parse_message_ids_bounded_utf8(raw, "", false)
 }
 
 /// Parses angle-bracketed identifiers (`<id@host> <id2@host>`) with bare fallback.
@@ -803,12 +830,34 @@ priv const QUOTED_SCAN_LUT: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ]
 
+// Lookup table for fast unquoted display-name / bare-addr scanning in `parse_address_list_bounded_utf8`:
+//   0 = normal, 1 = '<' | ',', 2 = bail ('"' | '(' | ')' | ':' | ';' | '>'),
+//   3 = '@', 4 = '=', 5 = '\r' | '\n', 6 = ' ' | '\t'
+priv const ADDR_UNQUOTED_LUT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 5, 0, 0, 5, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    6, 0, 2, 0, 0, 0, 0, 0, 2, 2, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 1, 4, 2, 0,
+    3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
 /// Fast zero-temporary parser for clean comma-separated mailboxes (`"Name" <addr>`,
 /// `=?charset?B|Q?...?= <addr>`, `Name <addr>`, `<addr>`, or bare `user@host`).
-/// Falls back to `parse_address_list_general` on comments, groups, escapes, obs-routes, or
-/// ambiguous forms so semantics stay 100% identical.
+/// Uses `src_str` (when already UTF-8 validated) to avoid redundant `validate_utf8` scans,
+/// and falls back to `parse_address_list_general` on comments, groups, escapes, or obs-routes.
 @overflow(wrap)
-priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
+priv fn parse_address_list_bounded_utf8(raw: [u8], src_str: str, src_valid: bool) -> AddressList {
     let lim = raw.len()
     let i: u64 = 0
     while i < lim && is_ascii_ws(raw[i]) { i += 1 }
@@ -849,11 +898,11 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
             while i < lim && is_ascii_ws(raw[i]) { i += 1 }
             if i >= lim || raw[i] != '<' { return parse_address_list_general(raw) }
             let (qs, qe) = trim_fws_range(raw, q_start, q_end)
-            if qs < qe {
-                name_opt = .Some(from_utf8_lossy(raw[qs..qe]))
+            if qs < qe && qe <= lim {
+                name_opt = .Some(slice_known_utf8(raw, src_str, src_valid, qs, qe))
             }
         } else if b != '<' {
-            // Unquoted display name before `<addr>` OR bare `user@host`
+            // Unquoted display name before `<addr>` OR bare `user@host` (single LUT load per byte)
             let ns = i
             let saw_ew = false
             let saw_crlf = false
@@ -861,22 +910,27 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
             let saw_ws = false
             let j = i
             while j < lim {
-                let c = raw[j]
-                if c == '<' || c == ',' { break }
-                if c == '"' || c == '(' || c == ')' || c == ':' || c == ';' || c == '>' {
+                let ucls = ADDR_UNQUOTED_LUT[raw[j].to_u64()]
+                if ucls == 0u8 {
+                    j += 1
+                } else if ucls == 1u8 {
+                    break
+                } else if ucls == 2u8 {
                     return parse_address_list_general(raw)
-                }
-                if c == '@' {
+                } else if ucls == 6u8 {
+                    saw_ws = true
+                    j += 1
+                } else if ucls == 4u8 {
+                    if j + 1 < lim && raw[j + 1] == '?' { saw_ew = true }
+                    j += 1
+                } else if ucls == 3u8 {
                     saw_at = true
-                } else if c == '=' && j + 1 < lim && raw[j + 1] == '?' {
-                    saw_ew = true
-                } else if c == '\r' || c == '\n' {
+                    j += 1
+                } else {
                     saw_crlf = true
                     saw_ws = true
-                } else if c == ' ' || c == '\t' {
-                    saw_ws = true
+                    j += 1
                 }
-                j += 1
             }
             if j >= lim || raw[j] == ',' {
                 // Clean bare `user@host` (single token without whitespace before `,` or EOF)
@@ -893,7 +947,7 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
                 }
                 items.push(.Mailbox(Mailbox {
                     name: .None,
-                    address: .Some(from_utf8_lossy(raw[ns..ne])),
+                    address: .Some(slice_known_utf8(raw, src_str, src_valid, ns, ne)),
                 }))
                 i = if j < lim { j + 1 } else { lim }
                 while i < lim && is_ascii_ws(raw[i]) { i += 1 }
@@ -907,7 +961,7 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
                 let dec = if saw_ew || saw_crlf {
                     decode_rfc2047_bounded(raw[ns..ne])
                 } else {
-                    from_utf8_lossy(raw[ns..ne])
+                    slice_known_utf8(raw, src_str, src_valid, ns, ne)
                 }
                 if !dec.is_empty() {
                     name_opt = .Some(move dec)
@@ -931,7 +985,7 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
             k += 1
         }
         if k >= lim || k == a_start { return parse_address_list_general(raw) }
-        let addr_str = from_utf8_lossy(raw[a_start..k])
+        let addr_str = slice_known_utf8(raw, src_str, src_valid, a_start, k)
         i = k + 1
         while i < lim && is_ascii_ws(raw[i]) { i += 1 }
         if i < lim && raw[i] != ',' { return parse_address_list_general(raw) }
@@ -945,6 +999,11 @@ priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
         }
     }
     AddressList { items }
+}
+
+@inline(always)
+priv fn parse_address_list_bounded(raw: [u8]) -> AddressList {
+    parse_address_list_bounded_utf8(raw, "", false)
 }
 
 @cold
@@ -1391,6 +1450,7 @@ priv fn sort_raw_params_by_section(mut list: Vec<RawParam>) {
 
 /// Fast SWAR lowercase interning for frequent MIME type/subtype/parameter names (zero heap alloc).
 /// Pure-alpha targets use `(load_u32_le/load_u64_le | 0x20...) == LOWER_CONST` (zero false positives).
+@inline(always)
 @overflow(wrap)
 priv fn intern_ct_lower(raw: [u8]) -> str {
     let n = raw.len()
@@ -1452,14 +1512,17 @@ priv fn intern_ct_lower(raw: [u8]) -> str {
     ascii_lower_from_bytes(raw)
 }
 
-@inline
-priv fn intern_param_val_lossy(raw: [u8]) -> str {
-    if raw.len() == 5 && raw[4] == '8' {
-        let w0 = std.bytes.load_u32_le(raw, 0)
+@inline(always)
+@overflow(wrap)
+priv fn intern_param_val_utf8(raw: [u8], src_str: str, src_valid: bool, a: u64, b: u64) -> str {
+    let n = raw.len()
+    if a >= b || b > n { return "" }
+    if b - a == 5 && raw[a + 4] == '8' {
+        let w0 = std.bytes.load_u32_le(raw, a)
         if w0 == 0x2d667475u32 { return "utf-8" }
         if w0 == 0x2d465455u32 { return "UTF-8" }
     }
-    from_utf8_lossy(raw)
+    slice_known_utf8(raw, src_str, src_valid, a, b)
 }
 
 @cold
@@ -1533,7 +1596,7 @@ priv fn reassemble_rfc2231_params(raw_params: Vec<RawParam>) -> Vec<Param> {
 }
 
 @overflow(wrap)
-priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
+priv fn parse_content_type_bounded_utf8(raw: [u8], src_str: str, src_valid: bool) -> Option<ContentType> {
     let lim = raw.len()
     let i = skip_ct_cfws(raw, 0, lim)
     if i >= lim { return .None }
@@ -1557,6 +1620,45 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
         }
         if i > st_start {
             subtype = .Some(intern_ct_lower(raw[st_start..i]))
+        }
+    }
+
+    // Fast path for clean single-parameter header: `type[/sub]; key="clean_val"[\r\n|\n]`
+    if i < lim && raw[i] == ';' {
+        let p = i + 1
+        if p < lim && raw[p] == ' ' { p += 1 }
+        if p < lim && raw[p] > ' ' && raw[p] != '(' && raw[p] != ';' {
+            let ks = p
+            let has_star = false
+            while p < lim {
+                let kcls = CT_KEY_STOP_LUT[raw[p].to_u64()]
+                if kcls == 1u8 { break }
+                if kcls == 2u8 { has_star = true; break }
+                p += 1
+            }
+            if !has_star && p > ks && p + 2 < lim && raw[p] == '=' && raw[p + 1] == '"' {
+                let ke = p
+                let qs = p + 2
+                let q = qs
+                while q < lim && QUOTED_SCAN_LUT[raw[q].to_u64()] == 0u8 {
+                    q += 1
+                }
+                if q < lim && raw[q] == '"' {
+                    let after = q + 1
+                    if after == lim
+                        || (after + 2 == lim && raw[after] == '\r' && raw[after + 1] == '\n')
+                        || (after + 1 == lim && raw[after] == '\n')
+                    {
+                        let key_lower = intern_ct_lower(raw[ks..ke])
+                        let val_str = intern_param_val_utf8(raw, src_str, src_valid, qs, q)
+                        return .Some(ContentType {
+                            ctype,
+                            subtype,
+                            params: [Param { name: move key_lower, value: move val_str }],
+                        })
+                    }
+                }
+            }
         }
     }
 
@@ -1632,11 +1734,10 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
                 }
             }
             if !saw_special {
-                let qv = raw[q_start..j]
                 val_str = if is_enc || !saw_ew {
-                    intern_param_val_lossy(qv)
+                    intern_param_val_utf8(raw, src_str, src_valid, q_start, j)
                 } else {
-                    decode_rfc2047_bounded(qv)
+                    decode_rfc2047_bounded(raw[q_start..j])
                 }
                 i = if j < lim { j + 1 } else { lim }
             } else {
@@ -1695,11 +1796,10 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
                 }
                 i += 1
             }
-            let slice = raw[v_start..v_end]
             val_str = if is_enc || !saw_ew {
-                intern_param_val_lossy(slice)
+                intern_param_val_utf8(raw, src_str, src_valid, v_start, v_end)
             } else {
-                decode_rfc2047_bounded(slice)
+                decode_rfc2047_bounded(raw[v_start..v_end])
             }
         }
 
@@ -1757,6 +1857,11 @@ priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
         return .Some(ContentType { ctype, subtype, params: simple_params })
     }
     .Some(ContentType { ctype, subtype, params: reassemble_rfc2231_params(raw_params) })
+}
+
+@inline(always)
+priv fn parse_content_type_bounded(raw: [u8]) -> Option<ContentType> {
+    parse_content_type_bounded_utf8(raw, "", false)
 }
 
 /// Parses `Content-Type` or `Content-Disposition` including RFC 2231/5987 continuations & charsets
@@ -1847,22 +1952,24 @@ priv fn is_valid_ipv6(bytes: [u8]) -> bool {
     }
 }
 
-priv fn extract_ip_str(bytes: [u8]) -> Option<str> {
-    if bytes.len() < 2 { return .None }
-    let b0 = bytes[0]
+priv fn extract_ip_str_utf8(raw: [u8], src_str: str, src_valid: bool, a: u64, b: u64) -> Option<str> {
+    let n = raw.len()
+    if a >= b || b > n || b - a < 2 { return .None }
+    let b0 = raw[a]
     let could_be_ip = (b0 >= '0' && b0 <= '9')
         || (b0 >= 'a' && b0 <= 'f')
         || (b0 >= 'A' && b0 <= 'F')
         || b0 == ':' || b0 == 'i' || b0 == 'I'
     if !could_be_ip { return .None }
-    // Strip optional "IPv6:" prefix (case-insensitive)
-    let slice = if bytes.len() > 5 && bytes_eq_ci_lower(bytes[0..5], "ipv6:") {
-        bytes[5..bytes.len()]
+    // Strip optional "IPv6:" prefix (case-insensitive), guarded by first byte
+    let s = if b - a > 5 && (b0 == 'i' || b0 == 'I') && bytes_eq_ci_lower(raw[a..a + 5], "ipv6:") {
+        a + 5
     } else {
-        bytes
+        a
     }
+    let slice = raw[s..b]
     if is_valid_ipv4(slice) {
-        .Some(from_utf8_lossy(slice))
+        .Some(slice_known_utf8(raw, src_str, src_valid, s, b))
     } else if is_valid_ipv6(slice) {
         .Some(ascii_lower_from_bytes(slice))
     } else {
@@ -2056,12 +2163,36 @@ priv fn is_email_like(bytes: [u8]) -> bool {
     ats == 1 && has_alpha && bytes.len() >= 3
 }
 
-priv fn make_host(bytes: [u8]) -> Host {
-    if extract_ip_str(bytes) is .Some(ip) {
+@inline(always)
+priv fn make_host_utf8(raw: [u8], src_str: str, src_valid: bool, a: u64, b: u64) -> Host {
+    if extract_ip_str_utf8(raw, src_str, src_valid, a, b) is .Some(ip) {
         .IpAddr(ip)
     } else {
-        .Name(from_utf8_lossy(bytes))
+        .Name(slice_known_utf8(raw, src_str, src_valid, a, b))
     }
+}
+
+/// Fast SWAR matcher for standard TLS 1.3 cipher suites (avoids per-byte loop & UTF-8 revalidation).
+@inline(always)
+@overflow(wrap)
+priv fn match_common_tls_cipher(slice: [u8]) -> Option<str> {
+    let n = slice.len()
+    if n == 22 && slice[0] == 'T' {
+        let w0 = std.bytes.load_u64_le(slice, 0)
+        if w0 == 0x5f5345415f534c54u64 {
+            let w1 = std.bytes.load_u64_le(slice, 8)
+            let w2 = std.bytes.load_u64_le(slice, 14)
+            if w1 == 0x5f4d43475f363532u64 && w2 == 0x3438334148535f4du64 {
+                return .Some("TLS_AES_256_GCM_SHA384")
+            }
+            if w1 == 0x5f4d43475f383231u64 && w2 == 0x3635324148535f4du64 {
+                return .Some("TLS_AES_128_GCM_SHA256")
+            }
+        }
+    } else if n == 28 && slice[0] == 'T' && bytes_eq_literal(slice, "TLS_CHACHA20_POLY1305_SHA256") {
+        return .Some("TLS_CHACHA20_POLY1305_SHA256")
+    }
+    .None
 }
 
 @derive(Copy)
@@ -2074,12 +2205,12 @@ priv struct RecToken {
 
 // Lookup table for Received header tokenization:
 //   0 = word char
-//   1 = skip/delimiter (ws, ',', ';', '<', '>', '"')
-//   2 = '(', 3 = ')', 4 = '[', 5 = ']', 6 = '='
+//   1 = skip/delimiter (ws, ',', ';', '<', '>')
+//   2 = '(', 3 = ')', 4 = '[', 5 = ']', 6 = '=', 7 = '"' (triggers quoted fallback)
 priv const REC_CHAR_LUT: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    1, 0, 1, 0, 0, 0, 0, 0, 2, 3, 0, 0, 1, 0, 0, 0,
+    1, 0, 7, 0, 0, 0, 0, 0, 2, 3, 0, 0, 1, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 6, 1, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 5, 0, 0,
@@ -2095,32 +2226,46 @@ priv const REC_CHAR_LUT: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ]
 
-@inline
-priv fn is_received_kv_key(seg: [u8]) -> bool {
+/// Classifies a `Received` `key=value` prefix before `'='`:
+///   `0` = not a KV key, `1` = emit key (helo/ehlo/lhlo/id/ident/for), `2` = ignore key (`version`/`cipher`)
+@inline(always)
+priv fn classify_received_kv_key(seg: [u8]) -> u8 {
     let slen = seg.len()
     if slen == 7 {
-        (std.bytes.load_u32_le(seg, 0) | 0x20202020u32) == 0x73726576u32
+        if (std.bytes.load_u32_le(seg, 0) | 0x20202020u32) == 0x73726576u32
             && (std.bytes.load_u32_le(seg, 3) | 0x20202020u32) == 0x6e6f6973u32
+        {
+            2u8
+        } else {
+            0u8
+        }
     } else if slen == 6 {
-        (std.bytes.load_u32_le(seg, 0) | 0x20202020u32) == 0x68706963u32
+        if (std.bytes.load_u32_le(seg, 0) | 0x20202020u32) == 0x68706963u32
             && (std.bytes.load_u32_le(seg, 2) | 0x20202020u32) == 0x72656870u32
+        {
+            2u8
+        } else {
+            0u8
+        }
     } else if slen == 4 {
         let w = std.bytes.load_u32_le(seg, 0) | 0x20202020u32
-        w == 0x6f6c6568u32 || w == 0x6f6c6865u32 || w == 0x6f6c686cu32
+        if w == 0x6f6c6568u32 || w == 0x6f6c6865u32 || w == 0x6f6c686cu32 { 1u8 } else { 0u8 }
     } else if slen == 2 {
-        (seg[0] | 0x20u8) == 'i' && (seg[1] | 0x20u8) == 'd'
+        if (seg[0] | 0x20u8) == 'i' && (seg[1] | 0x20u8) == 'd' { 1u8 } else { 0u8 }
     } else if slen == 5 {
-        (std.bytes.load_u32_le(seg, 0) | 0x20202020u32) == 0x6e656469u32 && (seg[4] | 0x20u8) == 't'
+        if (std.bytes.load_u32_le(seg, 0) | 0x20202020u32) == 0x6e656469u32 && (seg[4] | 0x20u8) == 't' { 1u8 } else { 0u8 }
     } else if slen == 3 {
-        (seg[0] | 0x20u8) == 'f' && (seg[1] | 0x20u8) == 'o' && (seg[2] | 0x20u8) == 'r'
+        if (seg[0] | 0x20u8) == 'f' && (seg[1] | 0x20u8) == 'o' && (seg[2] | 0x20u8) == 'r' { 1u8 } else { 0u8 }
     } else {
-        false
+        0u8
     }
 }
 
 @overflow(wrap)
 priv fn eval_received_token(
     raw: [u8],
+    src_str: str,
+    src_valid: bool,
     tok_s: u64,
     tok_e: u64,
     tok_in_comment: bool,
@@ -2141,7 +2286,7 @@ priv fn eval_received_token(
             if w == 0x6d6f7266u32 && rec.from is .None {
                 in_from_clause = true
                 if has_next && !nxt_in_comment {
-                    rec.from = .Some(make_host(raw[nxt_s..nxt_e]))
+                    rec.from = .Some(make_host_utf8(raw, src_str, src_valid, nxt_s, nxt_e))
                     any_field = true
                     return 2
                 }
@@ -2164,7 +2309,7 @@ priv fn eval_received_token(
             if b0 == 'b' && b1 == 'y' {
                 in_from_clause = false
                 if has_next && !nxt_in_comment {
-                    rec.by = .Some(make_host(raw[nxt_s..nxt_e]))
+                    rec.by = .Some(make_host_utf8(raw, src_str, src_valid, nxt_s, nxt_e))
                     any_field = true
                     return 2
                 }
@@ -2173,7 +2318,7 @@ priv fn eval_received_token(
             if b0 == 'i' && b1 == 'd' {
                 in_from_clause = false
                 if has_next && !nxt_in_comment {
-                    rec.id = .Some(from_utf8_lossy(raw[nxt_s..nxt_e]))
+                    rec.id = .Some(slice_known_utf8(raw, src_str, src_valid, nxt_s, nxt_e))
                     any_field = true
                     return 2
                 }
@@ -2188,7 +2333,7 @@ priv fn eval_received_token(
                 if has_next && !nxt_in_comment {
                     let nslice = raw[nxt_s..nxt_e]
                     if is_email_like(nslice) {
-                        rec.for_addr = .Some(from_utf8_lossy(nslice))
+                        rec.for_addr = .Some(slice_known_utf8(raw, src_str, src_valid, nxt_s, nxt_e))
                         any_field = true
                         return 2
                     }
@@ -2198,7 +2343,7 @@ priv fn eval_received_token(
             if b0 == 'v' && b1 == 'i' && b2 == 'a' {
                 in_from_clause = false
                 if has_next && !nxt_in_comment {
-                    rec.via = .Some(from_utf8_lossy(raw[nxt_s..nxt_e]))
+                    rec.via = .Some(slice_known_utf8(raw, src_str, src_valid, nxt_s, nxt_e))
                     any_field = true
                     return 2
                 }
@@ -2218,7 +2363,7 @@ priv fn eval_received_token(
                 }
                 any_field = true
                 if has_next && nxt_in_comment {
-                    rec.helo = .Some(make_host(raw[nxt_s..nxt_e]))
+                    rec.helo = .Some(make_host_utf8(raw, src_str, src_valid, nxt_s, nxt_e))
                     return 2
                 }
                 return 1
@@ -2229,7 +2374,7 @@ priv fn eval_received_token(
             && (slice[4] | 0x20u8) == 't'
         {
             if has_next && nxt_in_comment {
-                rec.ident = .Some(from_utf8_lossy(raw[nxt_s..nxt_e]))
+                rec.ident = .Some(slice_known_utf8(raw, src_str, src_valid, nxt_s, nxt_e))
                 any_field = true
                 return 2
             }
@@ -2243,22 +2388,29 @@ priv fn eval_received_token(
             }
         }
     }
-    if is_tls_cipher_token(slice) && (tok_in_comment || rec.tls_cipher is .None) {
-        rec.tls_cipher = .Some(from_utf8_lossy(slice))
-        any_field = true
-        return 1
+    if tok_in_comment || rec.tls_cipher is .None {
+        if match_common_tls_cipher(slice) is .Some(cstr) {
+            rec.tls_cipher = .Some(cstr)
+            any_field = true
+            return 1
+        }
+        if is_tls_cipher_token(slice) {
+            rec.tls_cipher = .Some(slice_known_utf8(raw, src_str, src_valid, tok_s, tok_e))
+            any_field = true
+            return 1
+        }
     }
     if in_from_clause {
-        if extract_ip_str(slice) is .Some(ip) {
+        if extract_ip_str_utf8(raw, src_str, src_valid, tok_s, tok_e) is .Some(ip) {
             if tok_in_bracket || (tok_in_comment && rec.from_ip is .None) {
                 rec.from_ip = .Some(ip)
                 any_field = true
             }
         } else if tok_in_comment && is_domain_like(slice) && rec.from_iprev is .None {
-            rec.from_iprev = .Some(from_utf8_lossy(slice))
+            rec.from_iprev = .Some(slice_known_utf8(raw, src_str, src_valid, tok_s, tok_e))
             any_field = true
         } else if tok_in_comment && is_email_like(slice) && rec.ident is .None {
-            rec.ident = .Some(from_utf8_lossy(slice))
+            rec.ident = .Some(slice_known_utf8(raw, src_str, src_valid, tok_s, tok_e))
             any_field = true
         }
     }
@@ -2267,14 +2419,14 @@ priv fn eval_received_token(
 
 @cold
 @overflow(wrap)
-priv fn parse_received_body_heap(raw: [u8], body_end: u64, mut rec: Received, mut any_field: bool) {
+priv fn parse_received_body_heap(raw: [u8], src_str: str, src_valid: bool, body_end: u64, mut rec: Received, mut any_field: bool) {
     let tokens: Vec<RecToken> = Vec.with_capacity(64)
     let depth: u64 = 0
     let in_brk = false
     let i: u64 = 0
     while i < body_end {
         let cls = REC_CHAR_LUT[raw[i].to_u64()]
-        if cls == 1u8 || cls == 6u8 {
+        if cls == 1u8 || cls == 6u8 || cls == 7u8 {
             i += 1
         } else if cls == 2u8 {
             depth += 1
@@ -2295,7 +2447,7 @@ priv fn parse_received_body_heap(raw: [u8], body_end: u64, mut rec: Received, mu
                 if c == 0u8 {
                     i += 1
                 } else if c == 6u8 {
-                    if is_received_kv_key(raw[start..i]) { break }
+                    if classify_received_kv_key(raw[start..i]) != 0u8 { break }
                     i += 1
                 } else {
                     break
@@ -2316,7 +2468,7 @@ priv fn parse_received_body_heap(raw: [u8], body_end: u64, mut rec: Received, mu
         let ne: u64 = if has_next { tokens[t + 1].end } else { 0 }
         let nc = if has_next { tokens[t + 1].in_comment } else { false }
         let step = eval_received_token(
-            raw, tok.start, tok.end, tok.in_comment, tok.in_bracket,
+            raw, src_str, src_valid, tok.start, tok.end, tok.in_comment, tok.in_bracket,
             has_next, ns, ne, nc, mut rec, mut any_field, mut in_from_clause,
         )
         t += step
@@ -2325,9 +2477,8 @@ priv fn parse_received_body_heap(raw: [u8], body_end: u64, mut rec: Received, mu
 
 @cold
 @overflow(wrap)
-priv fn parse_received_quoted(raw: [u8]) -> Option<Received> {
+priv fn parse_received_quoted_into(raw: [u8], src_str: str, src_valid: bool, mut rec: Received) -> bool {
     let lim = raw.len()
-    let rec = Received {}
     let any_field = false
     let semi_pos: Option<u64> = .None
     let c_depth: u64 = 0
@@ -2358,8 +2509,8 @@ priv fn parse_received_quoted(raw: [u8]) -> Option<Received> {
     } else {
         lim
     }
-    parse_received_body_heap(raw, body_end, mut rec, mut any_field)
-    if any_field { .Some(rec) } else { .None }
+    parse_received_body_heap(raw, src_str, src_valid, body_end, mut rec, mut any_field)
+    any_field
 }
 
 /// Scans the next token in a quote-free `Received` header in a single pass.
@@ -2367,7 +2518,8 @@ priv fn parse_received_quoted(raw: [u8]) -> Option<Received> {
 ///   `kind == 0` -> EOF
 ///   `kind == 1` -> `;` at depth 0 (`start` = index of `;`, caller parses trailing date)
 ///   `kind == 2` -> token slice `raw[start..end]`
-@inline
+///   `kind == 3` -> `'"'` encountered (caller falls back to `parse_received_quoted_into`)
+@inline(always)
 @overflow(wrap)
 priv fn read_rec_tok(
     raw: [u8],
@@ -2376,13 +2528,14 @@ priv fn read_rec_tok(
     mut depth: u64,
     mut in_brk: bool,
 ) -> (u8, u64, u64, bool, bool) {
-    while i < lim {
+    let end = if lim <= raw.len() { lim } else { raw.len() }
+    while i < end {
         let b = raw[i]
         let cls = REC_CHAR_LUT[b.to_u64()]
         if cls == 1u8 || cls == 6u8 {
             if b == ';' && depth == 0 {
                 let sp = i
-                i = lim
+                i = end
                 return (1u8, sp, sp, false, false)
             }
             i += 1
@@ -2398,34 +2551,44 @@ priv fn read_rec_tok(
         } else if cls == 5u8 {
             in_brk = false
             i += 1
+        } else if cls == 7u8 {
+            return (3u8, i, i, false, false)
         } else {
             let start = i
             i += 1
-            while i < lim {
+            let skip_kv = false
+            while i < end {
                 let c = REC_CHAR_LUT[raw[i].to_u64()]
                 if c == 0u8 {
                     i += 1
                 } else if c == 6u8 {
-                    if is_received_kv_key(raw[start..i]) { break }
+                    let kv = classify_received_kv_key(raw[start..i])
+                    if kv == 2u8 && depth > 0 {
+                        // Skip no-op `version=` / `cipher=` KV key directly in-pass
+                        i += 1
+                        skip_kv = true
+                        break
+                    }
+                    if kv != 0u8 { break }
                     i += 1
+                } else if c == 7u8 {
+                    return (3u8, i, i, false, false)
                 } else {
                     break
                 }
             }
+            if skip_kv { continue }
             return (2u8, start, i, depth > 0, in_brk)
         }
     }
-    (0u8, lim, lim, false, false)
+    (0u8, end, end, false, false)
 }
 
-/// Single-pass zero-allocation streaming `Received` parser (no `;` pre-scan, no token buffer).
+/// Single-pass zero-allocation streaming `Received` parser writing directly into caller's `rec`
+/// (eliminates 312B `Option<Received>` sret + redundant stack copies in `parse_header_block`).
 @overflow(wrap)
-priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
+priv fn parse_received_into(raw: [u8], src_str: str, src_valid: bool, mut rec: Received) -> bool {
     let lim = raw.len()
-    if std.bytes.find_byte(raw, 0, lim, '"') < lim {
-        return parse_received_quoted(raw)
-    }
-    let rec = Received {}
     let any_field = false
     let in_from_clause = false
     let i: u64 = 0
@@ -2433,14 +2596,18 @@ priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
     let in_brk = false
 
     let (k0, s0, e0, c0, b0) = read_rec_tok(raw, lim, mut i, mut depth, mut in_brk)
+    if k0 == 3u8 {
+        rec = Received {}
+        return parse_received_quoted_into(raw, src_str, src_valid, mut rec)
+    }
     if k0 == 1u8 {
         if parse_date_bytes_bounded(raw[s0 + 1..lim]) is .Some(dt) {
             rec.date = .Some(dt)
             any_field = true
         }
-        return if any_field { .Some(rec) } else { .None }
+        return any_field
     }
-    if k0 == 0u8 { return .None }
+    if k0 == 0u8 { return false }
 
     let cur_s = s0
     let cur_e = e0
@@ -2450,10 +2617,14 @@ priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
 
     while has_cur {
         let (nk, ns, ne, nc, nb) = read_rec_tok(raw, lim, mut i, mut depth, mut in_brk)
+        if nk == 3u8 {
+            rec = Received {}
+            return parse_received_quoted_into(raw, src_str, src_valid, mut rec)
+        }
         if nk == 1u8 {
             // Reached `;` at depth 0: evaluate current token with no successor, then parse date
             let _ = eval_received_token(
-                raw, cur_s, cur_e, cur_c, cur_b,
+                raw, src_str, src_valid, cur_s, cur_e, cur_c, cur_b,
                 false, 0, 0, false, mut rec, mut any_field, mut in_from_clause,
             )
             if parse_date_bytes_bounded(raw[ns + 1..lim]) is .Some(dt) {
@@ -2464,13 +2635,16 @@ priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
         }
         let has_next = nk == 2u8
         let step = eval_received_token(
-            raw, cur_s, cur_e, cur_c, cur_b,
+            raw, src_str, src_valid, cur_s, cur_e, cur_c, cur_b,
             has_next, ns, ne, nc, mut rec, mut any_field, mut in_from_clause,
         )
         if step == 2 {
             // Consumed both `cur` and `next`: read fresh `cur`
             let (fk, fs, fe, fc, fb) = read_rec_tok(raw, lim, mut i, mut depth, mut in_brk)
-            if fk == 1u8 {
+            if fk == 3u8 {
+                rec = Received {}
+                return parse_received_quoted_into(raw, src_str, src_valid, mut rec)
+            } else if fk == 1u8 {
                 if parse_date_bytes_bounded(raw[fs + 1..lim]) is .Some(dt) {
                     rec.date = .Some(dt)
                     any_field = true
@@ -2494,7 +2668,13 @@ priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
         }
     }
 
-    if any_field { .Some(rec) } else { .None }
+    any_field
+}
+
+@inline(always)
+priv fn parse_received_bounded(raw: [u8]) -> Option<Received> {
+    let rec = Received {}
+    if parse_received_into(raw, "", false, mut rec) { .Some(rec) } else { .None }
 }
 
 /// Parses an RFC 5321 `Received` trace header into structured fields.
