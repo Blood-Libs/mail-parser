@@ -527,3 +527,60 @@ test "v0.2.3 pure u8x32 pmaddwd base64 speculative rollback u8x32 qp and rfc2047
     let b60 = "=?utf-8?B?MDEyMzQ1Njc4OSAwMTIzNDU2Nzg5IDAxMjM0NTY3ODkgMDEyMzQ1Njc4OSAwMTIzNDU2Nzg5IGHDp8Ojbw==?="
     assert decode_rfc2047_str(b60) == "0123456789 0123456789 0123456789 0123456789 0123456789 ação"
 }
+
+test "v0.2.4 batched base64 8-line rollback alt layouts and u8x16 qp first_eq" {
+    // 1. 10 consecutive 76-col CRLF lines (crosses 8-line batch boundary) + LF and 64-col PEM parity
+    let l76 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0"
+    let b10_crlf = ""
+    let b10_lf = ""
+    for _ in 0..10 {
+        b10_crlf.push("${l76}\r\n")
+        b10_lf.push("${l76}\n")
+    }
+    b10_crlf.push("NTY3OA==\r\n")
+    b10_lf.push("NTY3OA==\n")
+    let (d10_crlf, bad10_c) = decode_base64_checked(as_bytes(b10_crlf))
+    let (d10_lf, bad10_l) = decode_base64_checked(as_bytes(b10_lf))
+    assert !bad10_c && !bad10_l
+    assert d10_crlf.len() == 57 * 10 + 4 && d10_crlf == d10_lf
+    assert d10_crlf[0] == 'A' && d10_crlf[57 * 8] == 'A' && d10_crlf[57 * 10 + 3] == '8'
+
+    // 2. Malformed byte on line 9 (second batch) and line 1 (first batch) rolls back cleanly
+    //    and matches the tolerant scalar stream with the invalid byte removed
+    let bad76 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ej!xMjM0"
+    let clean75 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejxMjM0"
+    let b9_bad = ""
+    let b9_exp = ""
+    for _ in 0..8 {
+        b9_bad.push("${l76}\r\n")
+        b9_exp.push("${l76}\r\n")
+    }
+    b9_bad.push("${bad76}\r\n${l76}\r\n")
+    b9_exp.push("${clean75}\r\n${l76}\r\n")
+    let (rb9, is_bad9) = decode_base64_checked(as_bytes(b9_bad))
+    let (exp9, exp9_bad) = decode_base64_checked(as_bytes(b9_exp))
+    assert is_bad9 && !exp9_bad && rb9 == exp9 && rb9.len() == 57 * 9 + 56
+    assert rb9[57 * 8 - 1] == '4' && rb9[57 * 8] == 'A'
+
+    let (rb1, is_bad1) = decode_base64_checked(as_bytes("${bad76}\r\n${l76}\r\n"))
+    let (exp1, exp1_bad) = decode_base64_checked(as_bytes("${clean75}\r\n${l76}\r\n"))
+    assert is_bad1 && !exp1_bad && rb1 == exp1 && rb1.len() == 56 + 57 && rb1[0] == 'A'
+
+    // 3. 10-line 64-col PEM CRLF/LF crossing 8-line batch in @cold decode_base64_simd_alt_lines
+    let l64 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2"
+    let pem_crlf = ""
+    let pem_lf = ""
+    for _ in 0..10 {
+        pem_crlf.push("${l64}\r\n")
+        pem_lf.push("${l64}\n")
+    }
+    let (dp_c, bp_c) = decode_base64_checked(as_bytes(pem_crlf))
+    let (dp_l, bp_l) = decode_base64_checked(as_bytes(pem_lf))
+    assert !bp_c && !bp_l && dp_c.len() == 48 * 10 && dp_c == dp_l
+
+    // 4. u8x16 QP with first_eq < 16 (skips copy_from_slice) vs first_eq >= 16 + soft breaks
+    let (q_short, qb_short) = decode_quoted_printable_checked(as_bytes("Ol=C3=A1, =C3=A7=C3=A3o=\r\n ok=3D1"))
+    assert !qb_short && vec_str(q_short) == "Olá, ção ok=1"
+    let (q_pref, qb_pref) = decode_quoted_printable_checked(as_bytes("Prefix longer than sixteen bytes =C3=A9=\n=3D2"))
+    assert !qb_pref && vec_str(q_pref) == "Prefix longer than sixteen bytes é=2"
+}

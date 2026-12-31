@@ -784,24 +784,6 @@ priv fn from_utf8_lossy(bytes: [u8]) -> str {
     std.text.from_utf8_lossy(bytes)
 }
 
-/// Slices a substring from `src_str` without re-running UTF-8 validation when `src_valid` is true
-/// (`src_str` was already validated byte-for-byte from `raw`) and `[a..b]` lands on UTF-8
-/// character boundaries; falls back to `std.text.from_utf8_lossy(raw[a..b])` otherwise.
-@inline(always)
-@overflow(wrap)
-priv fn slice_known_utf8(raw: [u8], src_str: str, src_valid: bool, a: u64, b: u64) -> str {
-    let n = raw.len()
-    if a >= b || b > n { return "" }
-    if src_valid
-        && src_str.len() == n
-        && (raw[a] & 0xC0u8) != 0x80u8
-        && (b == n || (raw[b] & 0xC0u8) != 0x80u8)
-    {
-        return src_str[a..b].clone()
-    }
-    std.text.from_utf8_lossy(raw[a..b])
-}
-
 @overflow(wrap)
 priv fn ascii_lower_from_bytes(bytes: [u8]) -> str {
     let n = bytes.len()

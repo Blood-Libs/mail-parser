@@ -562,3 +562,31 @@ test "v0.2.3 canonical date addr lut single param ct msgid and received into" {
     let .Some(rc3) = parse_received(" from h3.example ([ipv6:2001:db8::2]) by mx.example with ESMTPS id id3 (version=TLS1_2 cipher=ECDHE-RSA-AES128-GCM-SHA256); Mon, 01 Jan 2026 00:00:00 +0000") else { assert false; return }
     assert rc3.from_ip == .Some("2001:db8::2") && rc3.tls_version == .Some(.TlsV1_2) && rc3.tls_cipher == .Some("ECDHE-RSA-AES128-GCM-SHA256")
 }
+
+test "v0.2.4 boundary equals fast path inline ew address and received bracket ip" {
+    // 1. Single-param Content-Type with '=' inside quoted boundary stays on fast path; '=?' falls back to RFC 2047
+    let .Some(ct_eq) = parse_content_type(" multipart/mixed; boundary=\"----=_Part_Mix_0000_d271\"\r\n") else { assert false; return }
+    assert ct_eq.ctype == "multipart" && ct_eq.subtype == .Some("mixed")
+    assert ct_eq.boundary() == .Some("----=_Part_Mix_0000_d271")
+    let .Some(ct_alt) = parse_content_type(" multipart/alternative; boundary=\"----=_Alt_0001_ab12\"\n") else { assert false; return }
+    assert ct_alt.boundary() == .Some("----=_Alt_0001_ab12")
+    let .Some(ct_ew) = parse_content_type(" application/pdf; name=\"=?UTF-8?Q?Nota_Fiscal=2Epdf?=\"\r\n") else { assert false; return }
+    assert ct_ew.name() == .Some("Nota Fiscal.pdf")
+
+    // 2. Inline single-word =?UTF-8?B|Q?...?= <addr> fast path + clean quoted UTF-8 + multi-word fallback
+    let al = parse_address_list(" =?UTF-8?Q?Ana_Beatriz_Silva?= <ana@example.com>,\r\n \"Platô Infra\" <infra@example.net>,\r\n =?UTF-8?B?RGlyZXRvcmlhIFTDqWNuaWNh?= <dir@example.com>,\r\n =?UTF-8?B?Sm/Do28=?= =?UTF-8?Q?_Silva?= <multi@example.org>\r\n")
+    let mbs = al.mailboxes()
+    assert mbs.len() == 4
+    assert mbs[0].name == .Some("Ana Beatriz Silva") && mbs[0].address == .Some("ana@example.com")
+    assert mbs[1].name == .Some("Platô Infra") && mbs[1].address == .Some("infra@example.net")
+    assert mbs[2].name == .Some("Diretoria Técnica") && mbs[2].address == .Some("dir@example.com")
+    assert mbs[3].name == .Some("João Silva") && mbs[3].address == .Some("multi@example.org")
+
+    // 3. Received bracketed IP fast path in from clause + TLS1_3 cipher
+    let .Some(rc) = parse_received(" from smtp-out-1.example.org ([198.51.100.10])\r\n by mx.example.com with ESMTPS id q0000abc\r\n (version=TLS1_3 cipher=TLS_AES_256_GCM_SHA384); Mon, 01 Jan 2026 08:00:00 -0300\r\n") else { assert false; return }
+    assert rc.from == .Some(.Name("smtp-out-1.example.org"))
+    assert rc.from_ip == .Some("198.51.100.10")
+    assert rc.by == .Some(.Name("mx.example.com"))
+    assert rc.tls_version == .Some(.TlsV1_3)
+    assert rc.tls_cipher == .Some("TLS_AES_256_GCM_SHA384")
+}

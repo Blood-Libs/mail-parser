@@ -245,47 +245,51 @@ priv struct MimeClass {
     mime_type: MimeType
 }
 
-@inline(always)
 priv fn classify_mime(ct_opt: Option<ContentType>, parent_mime: MimeType) -> MimeClass {
     if ct_opt is .Some(ct) {
-        if ct.ctype == "multipart" {
-            let mt = if ct.subtype is .Some(sub) {
-                match sub {
-                    "mixed" => MimeType.MultipartMixed,
-                    "alternative" => MimeType.MultipartAlternative,
-                    "related" => MimeType.MultipartRelated,
-                    "digest" => MimeType.MultipartDigest,
-                    "signed" => MimeType.MultipartSigned,
-                    _ => MimeType.Other,
+        let cb: [u8] = ct.ctype
+        if !cb.is_empty() {
+            let b0 = cb[0]
+            if b0 == 't' && ct.ctype == "text" {
+                if ct.subtype is .Some(sub) {
+                    if sub == "plain" || sub.is_empty() {
+                        return MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
+                    } else if sub == "html" {
+                        return MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextHtml }
+                    } else {
+                        return MimeClass { is_multipart: false, is_inline_default: false, is_text: true, mime_type: .TextOther }
+                    }
                 }
-            } else {
-                MimeType.Other
-            }
-            MimeClass { is_multipart: true, is_inline_default: false, is_text: false, mime_type: mt }
-        } else if ct.ctype == "text" {
-            if ct.subtype is .Some(sub) {
-                if sub == "plain" || sub.is_empty() {
-                    MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
-                } else if sub == "html" {
-                    MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextHtml }
-                } else {
-                    MimeClass { is_multipart: false, is_inline_default: false, is_text: true, mime_type: .TextOther }
+                return MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
+            } else if b0 == 'm' {
+                if ct.ctype == "multipart" {
+                    let mt = if ct.subtype is .Some(sub) {
+                        match sub {
+                            "mixed" => MimeType.MultipartMixed,
+                            "alternative" => MimeType.MultipartAlternative,
+                            "related" => MimeType.MultipartRelated,
+                            "digest" => MimeType.MultipartDigest,
+                            "signed" => MimeType.MultipartSigned,
+                            _ => MimeType.Other,
+                        }
+                    } else {
+                        MimeType.Other
+                    }
+                    return MimeClass { is_multipart: true, is_inline_default: false, is_text: false, mime_type: mt }
+                } else if ct.ctype == "message" {
+                    let is_msg = if ct.subtype is .Some(sub) { sub == "rfc822" || sub == "global" } else { false }
+                    if is_msg {
+                        return MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Message }
+                    }
                 }
-            } else {
-                MimeClass { is_multipart: false, is_inline_default: true, is_text: true, mime_type: .TextPlain }
+            } else if (b0 == 'i' && ct.ctype == "image")
+                || (b0 == 'a' && ct.ctype == "audio")
+                || (b0 == 'v' && ct.ctype == "video")
+            {
+                return MimeClass { is_multipart: false, is_inline_default: true, is_text: false, mime_type: .InlineMedia }
             }
-        } else if ct.ctype == "image" || ct.ctype == "audio" || ct.ctype == "video" {
-            MimeClass { is_multipart: false, is_inline_default: true, is_text: false, mime_type: .InlineMedia }
-        } else if ct.ctype == "message" {
-            let is_msg = if ct.subtype is .Some(sub) { sub == "rfc822" || sub == "global" } else { false }
-            if is_msg {
-                MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Message }
-            } else {
-                MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Other }
-            }
-        } else {
-            MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Other }
         }
+        MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Other }
     } else if parent_mime is .MultipartDigest {
         MimeClass { is_multipart: false, is_inline_default: false, is_text: false, mime_type: .Message }
     } else {
@@ -293,7 +297,7 @@ priv fn classify_mime(ct_opt: Option<ContentType>, parent_mime: MimeType) -> Mim
     }
 }
 
-@inline(always)
+@inline
 priv fn classify_disposition(cd_opt: Option<ContentType>) -> DispositionKind {
     if cd_opt is .Some(cd) {
         if cd.ctype == "inline" {
@@ -317,7 +321,7 @@ priv struct Delimiter {
     fallback: bool
 }
 
-@inline(always)
+@inline
 @overflow(wrap)
 priv fn line_after(raw: [u8], from: u64) -> u64 {
     let n = raw.len()
@@ -326,7 +330,7 @@ priv fn line_after(raw: [u8], from: u64) -> u64 {
 }
 
 /// Fast delimiter match at `line` when the caller already verified `raw[line..line+2] == "--"`.
-@inline(always)
+@inline
 @overflow(wrap)
 priv fn delimiter_at_line_after_dd(raw: [u8], line: u64, frame_idx: u64, boundary: [u8]) -> Option<Delimiter> {
     let n = raw.len()
@@ -371,10 +375,9 @@ priv fn delimiter_at_line_after_dd(raw: [u8], line: u64, frame_idx: u64, boundar
     })
 }
 
-/// Unrolled 128-byte (`4x u8x32`) portable SIMD scanner for `"\n--"`, gated on a single combined
-/// `.bitmask()` of `'-'` across 4×32B vectors. Base64 bodies never contain `'-'`, skipping 128B per
-/// single bitmask barrier with 64B/32B/scalar tails.
-@inline(always)
+/// Compact 64-byte (`2x u8x32`) portable SIMD scanner for `"\n--"`, gated on `'-'` at `p+1`/`p+33`
+/// with a two-stage `'--'` filter before loading `'\n'` (skips `'\n'` loads on single-hyphen text/HTML
+/// tokens like `utf-8` or `SKU-00001`, while scanning Base64 at 64B per bitmask barrier).
 @overflow(wrap)
 priv fn find_nl_dash_dash(src: [u8], from: u64) -> u64 {
     let n = src.len()
@@ -382,54 +385,6 @@ priv fn find_nl_dash_dash(src: [u8], from: u64) -> u64 {
     let dash = std.simd.u8x32.splat('-')
     let nl = std.simd.u8x32.splat('\n')
     let p = from
-    if n >= 130 {
-        let end128 = n - 130
-        while p <= end128 {
-            let c0 = std.simd.u8x32.load(src, p + 1) == dash
-            let c1 = std.simd.u8x32.load(src, p + 33) == dash
-            let c2 = std.simd.u8x32.load(src, p + 65) == dash
-            let c3 = std.simd.u8x32.load(src, p + 97) == dash
-            if ((c0 | c1) | (c2 | c3)).bitmask() != 0u32 {
-                let m0 = c0.bitmask()
-                if m0 != 0u32 {
-                    let mb0 = m0
-                        & (std.simd.u8x32.load(src, p) == nl).bitmask()
-                        & (std.simd.u8x32.load(src, p + 2) == dash).bitmask()
-                    if mb0 != 0u32 {
-                        return p + mb0.trailing_zeros().to_u64()
-                    }
-                }
-                let m1 = c1.bitmask()
-                if m1 != 0u32 {
-                    let mb1 = m1
-                        & (std.simd.u8x32.load(src, p + 32) == nl).bitmask()
-                        & (std.simd.u8x32.load(src, p + 34) == dash).bitmask()
-                    if mb1 != 0u32 {
-                        return p + 32 + mb1.trailing_zeros().to_u64()
-                    }
-                }
-                let m2 = c2.bitmask()
-                if m2 != 0u32 {
-                    let mb2 = m2
-                        & (std.simd.u8x32.load(src, p + 64) == nl).bitmask()
-                        & (std.simd.u8x32.load(src, p + 66) == dash).bitmask()
-                    if mb2 != 0u32 {
-                        return p + 64 + mb2.trailing_zeros().to_u64()
-                    }
-                }
-                let m3 = c3.bitmask()
-                if m3 != 0u32 {
-                    let mb3 = m3
-                        & (std.simd.u8x32.load(src, p + 96) == nl).bitmask()
-                        & (std.simd.u8x32.load(src, p + 98) == dash).bitmask()
-                    if mb3 != 0u32 {
-                        return p + 96 + mb3.trailing_zeros().to_u64()
-                    }
-                }
-            }
-            p += 128
-        }
-    }
     if n >= 66 {
         let end64 = n - 66
         while p <= end64 {
@@ -438,20 +393,22 @@ priv fn find_nl_dash_dash(src: [u8], from: u64) -> u64 {
             if (c0 | c1).bitmask() != 0u32 {
                 let m0 = c0.bitmask()
                 if m0 != 0u32 {
-                    let mb0 = m0
-                        & (std.simd.u8x32.load(src, p) == nl).bitmask()
-                        & (std.simd.u8x32.load(src, p + 2) == dash).bitmask()
-                    if mb0 != 0u32 {
-                        return p + mb0.trailing_zeros().to_u64()
+                    let mm0 = m0 & (std.simd.u8x32.load(src, p + 2) == dash).bitmask()
+                    if mm0 != 0u32 {
+                        let mb0 = mm0 & (std.simd.u8x32.load(src, p) == nl).bitmask()
+                        if mb0 != 0u32 {
+                            return p + mb0.trailing_zeros().to_u64()
+                        }
                     }
                 }
                 let m1 = c1.bitmask()
                 if m1 != 0u32 {
-                    let mb1 = m1
-                        & (std.simd.u8x32.load(src, p + 32) == nl).bitmask()
-                        & (std.simd.u8x32.load(src, p + 34) == dash).bitmask()
-                    if mb1 != 0u32 {
-                        return p + 32 + mb1.trailing_zeros().to_u64()
+                    let mm1 = m1 & (std.simd.u8x32.load(src, p + 34) == dash).bitmask()
+                    if mm1 != 0u32 {
+                        let mb1 = mm1 & (std.simd.u8x32.load(src, p + 32) == nl).bitmask()
+                        if mb1 != 0u32 {
+                            return p + 32 + mb1.trailing_zeros().to_u64()
+                        }
                     }
                 }
             }
@@ -463,11 +420,12 @@ priv fn find_nl_dash_dash(src: [u8], from: u64) -> u64 {
         while p <= end32 {
             let m0 = (std.simd.u8x32.load(src, p + 1) == dash).bitmask()
             if m0 != 0u32 {
-                let mb0 = m0
-                    & (std.simd.u8x32.load(src, p) == nl).bitmask()
-                    & (std.simd.u8x32.load(src, p + 2) == dash).bitmask()
-                if mb0 != 0u32 {
-                    return p + mb0.trailing_zeros().to_u64()
+                let mm0 = m0 & (std.simd.u8x32.load(src, p + 2) == dash).bitmask()
+                if mm0 != 0u32 {
+                    let mb0 = mm0 & (std.simd.u8x32.load(src, p) == nl).bitmask()
+                    if mb0 != 0u32 {
+                        return p + mb0.trailing_zeros().to_u64()
+                    }
                 }
             }
             p += 32
@@ -530,6 +488,7 @@ priv struct ParseFrame {
     mime_type: MimeType
     bnd_len: u64
     bnd_first: u8
+    bnd_last: u8
     in_alternative: bool
     parts_seen: u64
     html_mark: u64
@@ -604,7 +563,7 @@ priv fn find_open_delimiter_at(frames: Vec<ParseFrame>, parts: Vec<MessagePart>,
     while idx > base {
         idx -= 1
         let f = frames[idx]
-        if f.is_multipart && f.bnd_len > 0 && f.bnd_len <= rem && f.bnd_first == b2 {
+        if f.is_multipart && f.bnd_len > 0 && f.bnd_len <= rem && f.bnd_first == b2 && src[line + 1 + f.bnd_len] == f.bnd_last {
             if f.part_id < parts.len() {
                 if parts[f.part_id].boundary is .Some(bstr) {
                     let bb: [u8] = bstr
@@ -658,7 +617,7 @@ priv fn seek_next_delimiter(frames: Vec<ParseFrame>, parts: Vec<MessagePart>, ba
 
 /// SWAR canonical `Content-Type` tag matcher for the 8 most common UTF-8 text/plain & text/html
 /// headers (`len` 27..30). Returns `0` on miss or `1..=8` on exact match (zero alloc, zero clone).
-@inline(always)
+@inline
 @overflow(wrap)
 priv fn match_canonical_text_ct_tag(raw: [u8]) -> u8 {
     let n = raw.len()
@@ -694,76 +653,140 @@ priv fn match_canonical_text_ct_tag(raw: [u8]) -> u8 {
     0u8
 }
 
-/// Validates `raw` once as UTF-8, returning `(owned_str, is_exact_utf8)`.
-/// When `is_exact_utf8` is true, substrings of `owned_str` match `raw` byte-for-byte without re-validating.
-@inline(always)
-priv fn decode_raw_header_value(raw: [u8]) -> (str, bool) {
-    if raw.is_empty() { return ("", true) }
-    try {
-        (std.bytes.to_str(raw)?, true)
-    } catch {
-        std.Malformed { .. } => (std.text.from_utf8_lossy(raw), false),
+/// Zero-`sret` SWAR classifier for the 11 canonical RFC-cased hot headers (`1..=11`, or `0` on miss).
+/// Returns a single `u8` in a register (zero `str` retains, zero tuple `sret`), letting
+/// `parse_header_block` keep a single `headers.push` site and minimal stack frame.
+@inline
+@overflow(wrap)
+priv fn classify_hot_header_tag(sub: [u8]) -> u8 {
+    let n = sub.len()
+    if n == 12 {
+        let w0 = std.bytes.load_u64_le(sub, 0)
+        let w1 = std.bytes.load_u32_le(sub, 8)
+        if w0 == 0x2d746e65746e6f43u64 && w1 == 0x65707954u32 { return 1u8 } // Content-Type
+        if w0 == 0x7265562d454d494du64 && w1 == 0x6e6f6973u32 { return 2u8 } // MIME-Version
+    } else if n == 25 {
+        if std.bytes.load_u64_le(sub, 0) == 0x2d746e65746e6f43u64
+            && std.bytes.load_u64_le(sub, 8) == 0x726566736e617254u64
+            && std.bytes.load_u64_le(sub, 16) == 0x6e69646f636e452du64
+            && sub[24] == 'g'
+        {
+            return 3u8 // Content-Transfer-Encoding
+        }
+    } else if n == 19 {
+        if std.bytes.load_u64_le(sub, 0) == 0x2d746e65746e6f43u64
+            && std.bytes.load_u64_le(sub, 8) == 0x7469736f70736944u64
+            && std.bytes.load_u32_le(sub, 15) == 0x6e6f6974u32
+        {
+            return 4u8 // Content-Disposition
+        }
+    } else if n == 4 {
+        let w0 = std.bytes.load_u32_le(sub, 0)
+        if w0 == 0x6d6f7246u32 { return 5u8 } // From
+        if w0 == 0x65746144u32 { return 6u8 } // Date
+    } else if n == 2 {
+        if sub[0] == 'T' && sub[1] == 'o' { return 7u8 } // To
+    } else if n == 8 {
+        let w0 = std.bytes.load_u64_le(sub, 0)
+        if w0 == 0x6465766965636552u64 { return 8u8 } // Received
+        if w0 == 0x72656c69614d2d58u64 { return 9u8 } // X-Mailer
+    } else if n == 7 {
+        if std.bytes.load_u32_le(sub, 0) == 0x6a627553u32
+            && std.bytes.load_u32_le(sub, 3) == 0x7463656au32
+        {
+            return 10u8 // Subject
+        }
+    } else if n == 10 {
+        if std.bytes.load_u64_le(sub, 0) == 0x2d6567617373654du64
+            && sub[8] == 'I'
+            && sub[9] == 'D'
+        {
+            return 11u8 // Message-ID
+        }
     }
-}
-
-@inline(always)
-priv fn apply_canonical_text_ct_tag(
-    tag: u8,
-    mut content_type: Option<ContentType>,
-    mut headers: Vec<Header>,
-    move raw_name: str,
-    field_start: u64,
-    val_start: u64,
-    field_end: u64,
-) {
-    let is_plain = tag == 1u8 || tag == 2u8 || tag == 5u8 || tag == 6u8
-    let is_lower = (tag & 1u8) != 0u8
-    let rv: str = match tag {
-        1u8 => " text/plain; charset=utf-8\r\n",
-        2u8 => " text/plain; charset=UTF-8\r\n",
-        3u8 => " text/html; charset=utf-8\r\n",
-        4u8 => " text/html; charset=UTF-8\r\n",
-        5u8 => " text/plain; charset=\"utf-8\"\r\n",
-        6u8 => " text/plain; charset=\"UTF-8\"\r\n",
-        7u8 => " text/html; charset=\"utf-8\"\r\n",
-        _ => " text/html; charset=\"UTF-8\"\r\n",
-    }
-    let ct = ContentType {
-        ctype: "text",
-        subtype: .Some(if is_plain { "plain" } else { "html" }),
-        params: [Param { name: "charset", value: if is_lower { "utf-8" } else { "UTF-8" } }],
-    }
-    content_type = .Some(ct.clone())
-    headers.push(Header {
-        name: .ContentType,
-        raw_name: move raw_name,
-        raw_value: rv,
-        value: .ContentType(move ct),
-        offset_field: field_start,
-        offset_start: val_start,
-        offset_end: field_end,
-    })
+    0u8
 }
 
 @cold
-priv fn push_empty_header(
-    mut headers: Vec<Header>,
-    move name: HeaderName,
-    move raw_name: str,
-    move raw_value: str,
+@overflow(wrap)
+priv fn parse_uncommon_header(
+    conf: MessageParser,
+    has_custom: bool,
+    raw_name_slice: [u8],
+    raw_val_slice: [u8],
     field_start: u64,
     val_start: u64,
     field_end: u64,
-) {
-    headers.push(Header {
-        name: move name,
+    next_idx: u32,
+    mut content_type: Option<ContentType>,
+    mut content_disposition: Option<ContentType>,
+    mut encoding: Encoding,
+    mut unknown_encoding: bool,
+    mut idx_subject: u32,
+    mut idx_from: u32,
+    mut idx_to: u32,
+    mut idx_date: u32,
+    mut idx_message_id: u32,
+) -> Header {
+    let (hname, raw_name, def_form) = classify_header_name_trimmed(raw_name_slice)
+    let raw_val_str = from_utf8_lossy(raw_val_slice)
+    let hval: HeaderValue = match hname {
+        .ContentType => {
+            if parse_content_type_bounded(raw_val_slice) is .Some(ct) {
+                content_type = .Some(ct.clone())
+                HeaderValue.ContentType(move ct)
+            } else {
+                HeaderValue.Empty
+            }
+        }
+        .ContentDisposition => {
+            if parse_content_type_bounded(raw_val_slice) is .Some(cd) {
+                content_disposition = .Some(cd.clone())
+                HeaderValue.ContentType(move cd)
+            } else {
+                HeaderValue.Empty
+            }
+        }
+        .ContentTransferEncoding => {
+            let (enc, known, text_opt) = parse_transfer_encoding_with_text(raw_val_slice)
+            encoding = enc
+            unknown_encoding = !known
+            HeaderValue.Text(if text_opt is .Some(t) { t } else { decode_rfc2047_bounded(raw_val_slice) })
+        }
+        _ => {
+            if hname is .Subject { idx_subject = next_idx }
+            else if hname is .From { idx_from = next_idx }
+            else if hname is .To { idx_to = next_idx }
+            else if hname is .Date { idx_date = next_idx }
+            else if hname is .MessageId { idx_message_id = next_idx }
+            let form = if has_custom {
+                resolve_header_form(conf, hname, raw_name_slice)
+            } else if hname is .Other(_) {
+                conf.unknown_headers
+            } else {
+                def_form
+            }
+            if form is .Raw {
+                let (rs, re) = trim_fws_range(raw_val_slice, 0, raw_val_slice.len())
+                if rs < re {
+                    HeaderValue.Text(from_utf8_lossy(raw_val_slice[rs..re]))
+                } else {
+                    HeaderValue.Empty
+                }
+            } else {
+                parse_header_form_bounded(form, raw_val_slice)
+            }
+        }
+    }
+    Header {
+        name: move hname,
         raw_name: move raw_name,
-        raw_value: move raw_value,
-        value: .Empty,
+        raw_value: move raw_val_str,
+        value: move hval,
         offset_field: field_start,
         offset_start: val_start,
         offset_end: field_end,
-    })
+    }
 }
 
 @overflow(wrap)
@@ -795,118 +818,69 @@ priv fn parse_header_block(
     let colon_v = std.simd.u8x32.splat(':')
     let nl_v = std.simd.u8x32.splat('\n')
     let line = offset
+    let res_body = n
+    let res_term = BlockTerm.Eof
 
     while line < n {
         // Check if an open multipart boundary cuts the header block
         if has_open_mp && line + 1 < n && src[line] == '-' && src[line + 1] == '-' {
             if find_open_delimiter_at(frames, parts, base, src, line) is .Some(d) {
-                return HeaderBlockResult {
-                    body: d.line,
-                    term: .Delim(d),
-                    headers,
-                    content_type,
-                    content_disposition,
-                    encoding,
-                    unknown_encoding,
-                    skipped,
-                    idx_subject,
-                    idx_from,
-                    idx_to,
-                    idx_date,
-                    idx_message_id,
-                }
+                res_body = d.line
+                res_term = .Delim(d)
+                break
             }
         }
         // Fast blank-line & printable-start checks (avoids space-skip loop on ~99% of lines)
         let first_b = src[line]
         let s = line
         if first_b == '\r' && line + 1 < n && src[line + 1] == '\n' {
-            return HeaderBlockResult {
-                body: line + 2,
-                term: .Blank,
-                headers,
-                content_type,
-                content_disposition,
-                encoding,
-                unknown_encoding,
-                skipped,
-                idx_subject,
-                idx_from,
-                idx_to,
-                idx_date,
-                idx_message_id,
-            }
+            res_body = line + 2
+            res_term = .Blank
+            break
         }
         if first_b == '\n' {
-            return HeaderBlockResult {
-                body: line + 1,
-                term: .Blank,
-                headers,
-                content_type,
-                content_disposition,
-                encoding,
-                unknown_encoding,
-                skipped,
-                idx_subject,
-                idx_from,
-                idx_to,
-                idx_date,
-                idx_message_id,
-            }
+            res_body = line + 1
+            res_term = .Blank
+            break
         }
         if first_b <= ' ' {
             while s < n && is_header_line_space(src[s]) { s += 1 }
             if s >= n {
-                return HeaderBlockResult {
-                    body: n,
-                    term: .Eof,
-                    headers,
-                    content_type,
-                    content_disposition,
-                    encoding,
-                    unknown_encoding,
-                    skipped,
-                    idx_subject,
-                    idx_from,
-                    idx_to,
-                    idx_date,
-                    idx_message_id,
-                }
+                res_body = n
+                res_term = .Eof
+                break
             }
             if src[s] == '\n' {
-                return HeaderBlockResult {
-                    body: s + 1,
-                    term: .Blank,
-                    headers,
-                    content_type,
-                    content_disposition,
-                    encoding,
-                    unknown_encoding,
-                    skipped,
-                    idx_subject,
-                    idx_from,
-                    idx_to,
-                    idx_date,
-                    idx_message_id,
-                }
+                res_body = s + 1
+                res_term = .Blank
+                break
             }
         }
-        // Inline 32-byte SIMD probe for ':' or '\n' (hits on ~99.9% of headers without function call)
+        // Compact inline `u8x32` loop for ':' or '\n' reusing hoisted `colon_v` & `nl_v` (0 std calls)
         let field_start = s
         let k = field_start
         if src[k] == ':' {
             while k < n && src[k] == ':' { k += 1 }
         }
-        let hit = if k + 32 <= n {
+        let hit = n
+        while k <= n && n - k >= 32 {
             let chunk = std.simd.u8x32.load(src, k)
             let mask = ((chunk == colon_v) | (chunk == nl_v)).bitmask()
             if mask != 0u32 {
-                k + mask.trailing_zeros().to_u64()
-            } else {
-                std.bytes.find_byte2(src, k + 32, n, ':', '\n')
+                hit = k + mask.trailing_zeros().to_u64()
+                break
             }
-        } else {
-            std.bytes.find_byte2(src, k, n, ':', '\n')
+            k += 32
+        }
+        if hit == n {
+            while k < n {
+                let c = src[k]
+                if c == ':' || c == '\n' {
+                    hit = k
+                    break
+                }
+                k += 1
+            }
         }
         if hit >= n || src[hit] == '\n' {
             // Line without ':' (e.g. mbox "From ..." envelope line or stray junk): skip this line
@@ -915,26 +889,28 @@ priv fn parse_header_block(
         }
         let col_pos = hit
         let val_start = col_pos + 1
-        // Inline field-end scan reusing hoisted `nl_v` (eliminates cross-shard `find_field_end_from` call)
+        // Compact inline `u8x32` field-end scan reusing hoisted `nl_v` (eliminates 3x inlined `find_byte`)
         let field_end = n
         let fi = val_start
         while fi < n {
-            let nl = if n >= 32 && fi <= n - 32 {
-                let m0 = (std.simd.u8x32.load(src, fi) == nl_v).bitmask()
-                if m0 != 0u32 {
-                    fi + m0.trailing_zeros().to_u64()
-                } else if n >= 64 && fi <= n - 64 {
-                    let m1 = (std.simd.u8x32.load(src, fi + 32) == nl_v).bitmask()
-                    if m1 != 0u32 {
-                        fi + 32 + m1.trailing_zeros().to_u64()
-                    } else {
-                        std.bytes.find_byte(src, fi + 64, n, '\n')
-                    }
-                } else {
-                    std.bytes.find_byte(src, fi + 32, n, '\n')
+            let scan = fi
+            let nl = n
+            while scan <= n && n - scan >= 32 {
+                let m = (std.simd.u8x32.load(src, scan) == nl_v).bitmask()
+                if m != 0u32 {
+                    nl = scan + m.trailing_zeros().to_u64()
+                    break
                 }
-            } else {
-                std.bytes.find_byte(src, fi, n, '\n')
+                scan += 32
+            }
+            if nl == n {
+                while scan < n {
+                    if src[scan] == '\n' {
+                        nl = scan
+                        break
+                    }
+                    scan += 1
+                }
             }
             if nl >= n {
                 field_end = n
@@ -959,97 +935,99 @@ priv fn parse_header_block(
             let raw_name_slice = src[field_start..name_end]
             let raw_val_slice = src[val_start..field_end]
             let next_idx: u32 = if headers.len() < 0xFFFF_FFFE { (headers.len() + 1).to_u32() } else { 0u32 }
-            let fast_handled = false
+            let htag: u8 = if !has_custom { classify_hot_header_tag(raw_name_slice) } else { 0u8 }
 
-            // Fused inline SWAR dispatch for the 11 canonical RFC-cased hot headers when `!has_custom`:
-            // avoids cross-shard `classify_header_name_trimmed` sret(56), 49-way switch, and 312B `hval` copy.
-            if !has_custom {
-                let nl_len = raw_name_slice.len()
-                if nl_len == 12 {
-                    let nw0 = std.bytes.load_u64_le(raw_name_slice, 0)
-                    let nw1 = std.bytes.load_u32_le(raw_name_slice, 8)
-                    if nw0 == 0x2d746e65746e6f43u64 && nw1 == 0x65707954u32 {
-                        // Content-Type
-                        let tag = match_canonical_text_ct_tag(raw_val_slice)
-                        if tag != 0u8 {
-                            apply_canonical_text_ct_tag(tag, mut content_type, mut headers, "Content-Type", field_start, val_start, field_end)
+            if htag == 0u8 {
+                headers.push(parse_uncommon_header(
+                    conf,
+                    has_custom,
+                    raw_name_slice,
+                    raw_val_slice,
+                    field_start,
+                    val_start,
+                    field_end,
+                    next_idx,
+                    mut content_type,
+                    mut content_disposition,
+                    mut encoding,
+                    mut unknown_encoding,
+                    mut idx_subject,
+                    mut idx_from,
+                    mut idx_to,
+                    mut idx_date,
+                    mut idx_message_id,
+                ))
+            } else {
+                let hname: HeaderName = match htag {
+                    1u8 => .ContentType,
+                    2u8 => .MimeVersion,
+                    3u8 => .ContentTransferEncoding,
+                    4u8 => .ContentDisposition,
+                    5u8 => .From,
+                    6u8 => .Date,
+                    7u8 => .To,
+                    8u8 => .Received,
+                    9u8 => .XMailer,
+                    10u8 => .Subject,
+                    _ => .MessageId,
+                }
+                let raw_name: str = match htag {
+                    1u8 => "Content-Type",
+                    2u8 => "MIME-Version",
+                    3u8 => "Content-Transfer-Encoding",
+                    4u8 => "Content-Disposition",
+                    5u8 => "From",
+                    6u8 => "Date",
+                    7u8 => "To",
+                    8u8 => "Received",
+                    9u8 => "X-Mailer",
+                    10u8 => "Subject",
+                    _ => "Message-ID",
+                }
+                let raw_val_str = ""
+                let hval: HeaderValue = match htag {
+                    1u8 => {
+                        let ctag = match_canonical_text_ct_tag(raw_val_slice)
+                        if ctag != 0u8 {
+                            let is_plain = ctag == 1u8 || ctag == 2u8 || ctag == 5u8 || ctag == 6u8
+                            let is_lower = (ctag & 1u8) != 0u8
+                            raw_val_str = match ctag {
+                                1u8 => " text/plain; charset=utf-8\r\n",
+                                2u8 => " text/plain; charset=UTF-8\r\n",
+                                3u8 => " text/html; charset=utf-8\r\n",
+                                4u8 => " text/html; charset=UTF-8\r\n",
+                                5u8 => " text/plain; charset=\"utf-8\"\r\n",
+                                6u8 => " text/plain; charset=\"UTF-8\"\r\n",
+                                7u8 => " text/html; charset=\"utf-8\"\r\n",
+                                _ => " text/html; charset=\"UTF-8\"\r\n",
+                            }
+                            let ct = ContentType {
+                                ctype: "text",
+                                subtype: .Some(if is_plain { "plain" } else { "html" }),
+                                params: [Param { name: "charset", value: if is_lower { "utf-8" } else { "UTF-8" } }],
+                            }
+                            content_type = .Some(ct.clone())
+                            HeaderValue.ContentType(move ct)
                         } else {
-                            let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                            let ct_opt = parse_content_type_bounded_utf8(raw_val_slice, rv, ok_u8)
-                            if ct_opt is .Some(ct) {
+                            raw_val_str = from_utf8_lossy(raw_val_slice)
+                            if parse_content_type_bounded(raw_val_slice) is .Some(ct) {
                                 content_type = .Some(ct.clone())
-                                headers.push(Header {
-                                    name: .ContentType,
-                                    raw_name: "Content-Type",
-                                    raw_value: move rv,
-                                    value: .ContentType(move ct),
-                                    offset_field: field_start,
-                                    offset_start: val_start,
-                                    offset_end: field_end,
-                                })
+                                HeaderValue.ContentType(move ct)
                             } else {
-                                push_empty_header(mut headers, .ContentType, "Content-Type", move rv, field_start, val_start, field_end)
+                                HeaderValue.Empty
                             }
                         }
-                        fast_handled = true
-                    } else if nw0 == 0x7265562d454d494du64 && nw1 == 0x6e6f6973u32 {
-                        // MIME-Version
-                        if raw_val_slice.len() == 6
-                            && std.bytes.load_u32_le(raw_val_slice, 0) == 0x302e3120u32
-                            && raw_val_slice[4] == '\r'
-                            && raw_val_slice[5] == '\n'
-                        {
-                            headers.push(Header {
-                                name: .MimeVersion,
-                                raw_name: "MIME-Version",
-                                raw_value: " 1.0\r\n",
-                                value: .Text("1.0"),
-                                offset_field: field_start,
-                                offset_start: val_start,
-                                offset_end: field_end,
-                            })
-                        } else {
-                            let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                            let (rs, re) = trim_fws_range(raw_val_slice, 0, raw_val_slice.len())
-                            if rs >= re {
-                                push_empty_header(mut headers, .MimeVersion, "MIME-Version", move rv, field_start, val_start, field_end)
-                            } else {
-                                let mv_s = if re - rs == 3 && bytes_eq_literal(raw_val_slice[rs..re], "1.0") {
-                                    "1.0"
-                                } else {
-                                    slice_known_utf8(raw_val_slice, rv, ok_u8, rs, re)
-                                }
-                                headers.push(Header {
-                                    name: .MimeVersion,
-                                    raw_name: "MIME-Version",
-                                    raw_value: move rv,
-                                    value: .Text(move mv_s),
-                                    offset_field: field_start,
-                                    offset_start: val_start,
-                                    offset_end: field_end,
-                                })
-                            }
-                        }
-                        fast_handled = true
                     }
-                } else if nl_len == 25 {
-                    if std.bytes.load_u64_le(raw_name_slice, 0) == 0x2d746e65746e6f43u64
-                        && std.bytes.load_u64_le(raw_name_slice, 8) == 0x726566736e617254u64
-                        && std.bytes.load_u64_le(raw_name_slice, 16) == 0x6e69646f636e452du64
-                        && raw_name_slice[24] == 'g'
-                    {
-                        // Content-Transfer-Encoding
+                    3u8 => {
                         let vn = raw_val_slice.len()
-                        let cte_rv = ""
-                        let cte_tv = ""
                         if vn == 9
                             && std.bytes.load_u64_le(raw_val_slice, 0) == 0x0d34366573616220u64
                             && raw_val_slice[8] == '\n'
                         {
                             encoding = .Base64
                             unknown_encoding = false
-                            cte_rv = " base64\r\n"
-                            cte_tv = "base64"
+                            raw_val_str = " base64\r\n"
+                            HeaderValue.Text("base64")
                         } else if vn == 19
                             && std.bytes.load_u64_le(raw_val_slice, 0) == 0x2d6465746f757120u64
                             && std.bytes.load_u64_le(raw_val_slice, 8) == 0x6c6261746e697270u64
@@ -1057,248 +1035,110 @@ priv fn parse_header_block(
                         {
                             encoding = .QuotedPrintable
                             unknown_encoding = false
-                            cte_rv = " quoted-printable\r\n"
-                            cte_tv = "quoted-printable"
+                            raw_val_str = " quoted-printable\r\n"
+                            HeaderValue.Text("quoted-printable")
                         } else if vn == 7
                             && std.bytes.load_u32_le(raw_val_slice, 0) == 0x69623720u32
                             && std.bytes.load_u32_le(raw_val_slice, 3) == 0x0a0d7469u32
                         {
                             encoding = .None
                             unknown_encoding = false
-                            cte_rv = " 7bit\r\n"
-                            cte_tv = "7bit"
+                            raw_val_str = " 7bit\r\n"
+                            HeaderValue.Text("7bit")
                         } else if vn == 7
                             && std.bytes.load_u32_le(raw_val_slice, 0) == 0x69623820u32
                             && std.bytes.load_u32_le(raw_val_slice, 3) == 0x0a0d7469u32
                         {
                             encoding = .None
                             unknown_encoding = false
-                            cte_rv = " 8bit\r\n"
-                            cte_tv = "8bit"
+                            raw_val_str = " 8bit\r\n"
+                            HeaderValue.Text("8bit")
                         } else {
-                            cte_rv = from_utf8_lossy(raw_val_slice)
+                            raw_val_str = from_utf8_lossy(raw_val_slice)
                             let (enc, known, text_opt) = parse_transfer_encoding_with_text(raw_val_slice)
                             encoding = enc
                             unknown_encoding = !known
-                            cte_tv = if text_opt is .Some(t) { t } else { decode_rfc2047_bounded(raw_val_slice) }
-                        }
-                        headers.push(Header {
-                            name: .ContentTransferEncoding,
-                            raw_name: "Content-Transfer-Encoding",
-                            raw_value: move cte_rv,
-                            value: .Text(move cte_tv),
-                            offset_field: field_start,
-                            offset_start: val_start,
-                            offset_end: field_end,
-                        })
-                        fast_handled = true
-                    }
-                } else if nl_len == 19 {
-                    if std.bytes.load_u64_le(raw_name_slice, 0) == 0x2d746e65746e6f43u64
-                        && std.bytes.load_u64_le(raw_name_slice, 8) == 0x7469736f70736944u64
-                        && std.bytes.load_u32_le(raw_name_slice, 15) == 0x6e6f6974u32
-                    {
-                        // Content-Disposition
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let cd_opt = parse_content_type_bounded_utf8(raw_val_slice, rv, ok_u8)
-                        if cd_opt is .Some(cd) {
-                            content_disposition = .Some(cd.clone())
-                            headers.push(Header {
-                                name: .ContentDisposition,
-                                raw_name: "Content-Disposition",
-                                raw_value: move rv,
-                                value: .ContentType(move cd),
-                                offset_field: field_start,
-                                offset_start: val_start,
-                                offset_end: field_end,
-                            })
-                        } else {
-                            push_empty_header(mut headers, .ContentDisposition, "Content-Disposition", move rv, field_start, val_start, field_end)
-                        }
-                        fast_handled = true
-                    }
-                } else if nl_len == 4 {
-                    let nw0 = std.bytes.load_u32_le(raw_name_slice, 0)
-                    if nw0 == 0x6d6f7246u32 {
-                        // From
-                        idx_from = next_idx
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let list = parse_address_list_bounded_utf8(raw_val_slice, rv, ok_u8)
-                        if list.is_empty() {
-                            push_empty_header(mut headers, .From, "From", move rv, field_start, val_start, field_end)
-                        } else {
-                            headers.push(Header {
-                                name: .From, raw_name: "From", raw_value: move rv, value: .Address(move list),
-                                offset_field: field_start, offset_start: val_start, offset_end: field_end,
-                            })
-                        }
-                        fast_handled = true
-                    } else if nw0 == 0x65746144u32 {
-                        // Date
-                        idx_date = next_idx
-                        let rv = from_utf8_lossy(raw_val_slice)
-                        if parse_date_bytes_bounded(raw_val_slice) is .Some(dt) {
-                            headers.push(Header {
-                                name: .Date, raw_name: "Date", raw_value: move rv, value: .DateTime(dt),
-                                offset_field: field_start, offset_start: val_start, offset_end: field_end,
-                            })
-                        } else {
-                            push_empty_header(mut headers, .Date, "Date", move rv, field_start, val_start, field_end)
-                        }
-                        fast_handled = true
-                    }
-                } else if nl_len == 2 {
-                    if raw_name_slice[0] == 'T' && raw_name_slice[1] == 'o' {
-                        // To
-                        idx_to = next_idx
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let list = parse_address_list_bounded_utf8(raw_val_slice, rv, ok_u8)
-                        if list.is_empty() {
-                            push_empty_header(mut headers, .To, "To", move rv, field_start, val_start, field_end)
-                        } else {
-                            headers.push(Header {
-                                name: .To, raw_name: "To", raw_value: move rv, value: .Address(move list),
-                                offset_field: field_start, offset_start: val_start, offset_end: field_end,
-                            })
-                        }
-                        fast_handled = true
-                    }
-                } else if nl_len == 8 {
-                    let nw0 = std.bytes.load_u64_le(raw_name_slice, 0)
-                    if nw0 == 0x6465766965636552u64 {
-                        // Received (in-place `parse_received_into` avoids 312B `Option<Received>` sret)
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let rec = Received {}
-                        if parse_received_into(raw_val_slice, rv, ok_u8, mut rec) {
-                            headers.push(Header {
-                                name: .Received, raw_name: "Received", raw_value: move rv, value: .Received(move rec),
-                                offset_field: field_start, offset_start: val_start, offset_end: field_end,
-                            })
-                        } else {
-                            push_empty_header(mut headers, .Received, "Received", move rv, field_start, val_start, field_end)
-                        }
-                        fast_handled = true
-                    } else if nw0 == 0x72656c69614d2d58u64 {
-                        // X-Mailer (Raw form, sliced directly from validated `rv`)
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let (rs, re) = trim_fws_range(raw_val_slice, 0, raw_val_slice.len())
-                        if rs >= re {
-                            push_empty_header(mut headers, .XMailer, "X-Mailer", move rv, field_start, val_start, field_end)
-                        } else {
-                            let val_s = slice_known_utf8(raw_val_slice, rv, ok_u8, rs, re)
-                            headers.push(Header {
-                                name: .XMailer, raw_name: "X-Mailer", raw_value: move rv, value: .Text(move val_s),
-                                offset_field: field_start, offset_start: val_start, offset_end: field_end,
-                            })
-                        }
-                        fast_handled = true
-                    }
-                } else if nl_len == 7 {
-                    if std.bytes.load_u32_le(raw_name_slice, 0) == 0x6a627553u32
-                        && std.bytes.load_u32_le(raw_name_slice, 3) == 0x7463656au32
-                    {
-                        // Subject
-                        idx_subject = next_idx
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let dec = decode_rfc2047_bounded_utf8(raw_val_slice, rv, ok_u8)
-                        headers.push(Header {
-                            name: .Subject, raw_name: "Subject", raw_value: move rv, value: .Text(move dec),
-                            offset_field: field_start, offset_start: val_start, offset_end: field_end,
-                        })
-                        fast_handled = true
-                    }
-                } else if nl_len == 10 {
-                    if std.bytes.load_u64_le(raw_name_slice, 0) == 0x2d6567617373654du64
-                        && raw_name_slice[8] == 'I'
-                        && raw_name_slice[9] == 'D'
-                    {
-                        // Message-ID
-                        idx_message_id = next_idx
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let ids = parse_message_ids_bounded_utf8(raw_val_slice, rv, ok_u8)
-                        if ids.is_empty() {
-                            push_empty_header(mut headers, .MessageId, "Message-ID", move rv, field_start, val_start, field_end)
-                        } else {
-                            headers.push(Header {
-                                name: .MessageId, raw_name: "Message-ID", raw_value: move rv, value: .TextList(move ids),
-                                offset_field: field_start, offset_start: val_start, offset_end: field_end,
-                            })
-                        }
-                        fast_handled = true
-                    }
-                }
-            }
-
-            if !fast_handled {
-                let (hname, raw_name, def_form) = classify_header_name_trimmed(raw_name_slice)
-                let raw_val_str = ""
-                let hval: HeaderValue = match hname {
-                    .ContentType => {
-                        let tag = match_canonical_text_ct_tag(raw_val_slice)
-                        if tag != 0u8 {
-                            apply_canonical_text_ct_tag(tag, mut content_type, mut headers, move raw_name, field_start, val_start, field_end)
-                            total_headers += 1
-                            line = field_end
-                            continue
-                        }
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let ct_opt = parse_content_type_bounded_utf8(raw_val_slice, rv, ok_u8)
-                        raw_val_str = move rv
-                        if ct_opt is .Some(ct) {
-                            content_type = .Some(ct.clone())
-                            HeaderValue.ContentType(move ct)
-                        } else {
-                            HeaderValue.Empty
+                            HeaderValue.Text(if text_opt is .Some(t) { t } else { decode_rfc2047_bounded(raw_val_slice) })
                         }
                     }
-                    .ContentDisposition => {
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let cd_opt = parse_content_type_bounded_utf8(raw_val_slice, rv, ok_u8)
-                        raw_val_str = move rv
-                        if cd_opt is .Some(cd) {
+                    4u8 => {
+                        raw_val_str = from_utf8_lossy(raw_val_slice)
+                        if parse_content_type_bounded(raw_val_slice) is .Some(cd) {
                             content_disposition = .Some(cd.clone())
                             HeaderValue.ContentType(move cd)
                         } else {
                             HeaderValue.Empty
                         }
                     }
-                    .ContentTransferEncoding => {
+                    5u8 => {
+                        idx_from = next_idx
                         raw_val_str = from_utf8_lossy(raw_val_slice)
-                        let (enc, known, text_opt) = parse_transfer_encoding_with_text(raw_val_slice)
-                        encoding = enc
-                        unknown_encoding = !known
-                        if text_opt is .Some(t) {
-                            HeaderValue.Text(t)
+                        let list = parse_address_list_bounded(raw_val_slice)
+                        if list.is_empty() { HeaderValue.Empty } else { HeaderValue.Address(move list) }
+                    }
+                    7u8 => {
+                        idx_to = next_idx
+                        raw_val_str = from_utf8_lossy(raw_val_slice)
+                        let list = parse_address_list_bounded(raw_val_slice)
+                        if list.is_empty() { HeaderValue.Empty } else { HeaderValue.Address(move list) }
+                    }
+                    10u8 => {
+                        idx_subject = next_idx
+                        raw_val_str = from_utf8_lossy(raw_val_slice)
+                        HeaderValue.Text(decode_rfc2047_bounded(raw_val_slice))
+                    }
+                    8u8 => {
+                        raw_val_str = from_utf8_lossy(raw_val_slice)
+                        let rec = Received {}
+                        if parse_received_into(raw_val_slice, mut rec) {
+                            HeaderValue.Received(move rec)
                         } else {
-                            HeaderValue.Text(decode_rfc2047_bounded(raw_val_slice))
+                            HeaderValue.Empty
                         }
                     }
-                    _ => {
-                        if hname is .Subject { idx_subject = next_idx }
-                        else if hname is .From { idx_from = next_idx }
-                        else if hname is .To { idx_to = next_idx }
-                        else if hname is .Date { idx_date = next_idx }
-                        else if hname is .MessageId { idx_message_id = next_idx }
-                        let (rv, ok_u8) = decode_raw_header_value(raw_val_slice)
-                        let form = if has_custom {
-                            resolve_header_form(conf, hname, raw_name_slice)
-                        } else if hname is .Other(_) {
-                            conf.unknown_headers
+                    6u8 => {
+                        idx_date = next_idx
+                        raw_val_str = from_utf8_lossy(raw_val_slice)
+                        if parse_date_bytes_bounded(raw_val_slice) is .Some(dt) {
+                            HeaderValue.DateTime(dt)
                         } else {
-                            def_form
+                            HeaderValue.Empty
                         }
-                        let parsed_val: HeaderValue = if form is .Raw {
+                    }
+                    11u8 => {
+                        idx_message_id = next_idx
+                        raw_val_str = from_utf8_lossy(raw_val_slice)
+                        let ids = parse_message_ids_bounded(raw_val_slice)
+                        if ids.is_empty() { HeaderValue.Empty } else { HeaderValue.TextList(move ids) }
+                    }
+                    2u8 => {
+                        if raw_val_slice.len() == 6
+                            && std.bytes.load_u32_le(raw_val_slice, 0) == 0x302e3120u32
+                            && raw_val_slice[4] == '\r'
+                            && raw_val_slice[5] == '\n'
+                        {
+                            raw_val_str = " 1.0\r\n"
+                            HeaderValue.Text("1.0")
+                        } else {
+                            raw_val_str = from_utf8_lossy(raw_val_slice)
                             let (rs, re) = trim_fws_range(raw_val_slice, 0, raw_val_slice.len())
                             if rs >= re {
                                 HeaderValue.Empty
+                            } else if re - rs == 3 && bytes_eq_literal(raw_val_slice[rs..re], "1.0") {
+                                HeaderValue.Text("1.0")
                             } else {
-                                HeaderValue.Text(slice_known_utf8(raw_val_slice, rv, ok_u8, rs, re))
+                                HeaderValue.Text(from_utf8_lossy(raw_val_slice[rs..re]))
                             }
-                        } else {
-                            parse_header_form_bounded(form, raw_val_slice)
                         }
-                        raw_val_str = move rv
-                        move parsed_val
+                    }
+                    _ => {
+                        raw_val_str = from_utf8_lossy(raw_val_slice)
+                        let (rs, re) = trim_fws_range(raw_val_slice, 0, raw_val_slice.len())
+                        if rs < re {
+                            HeaderValue.Text(from_utf8_lossy(raw_val_slice[rs..re]))
+                        } else {
+                            HeaderValue.Empty
+                        }
                     }
                 }
                 headers.push(Header {
@@ -1319,8 +1159,8 @@ priv fn parse_header_block(
     }
 
     HeaderBlockResult {
-        body: n,
-        term: .Eof,
+        body: res_body,
+        term: res_term,
         headers,
         content_type,
         content_disposition,
@@ -1346,7 +1186,7 @@ priv fn get_source_bytes(raw: Vec<u8>, decoded_sources: Vec<Vec<u8>>, source_ind
     }
 }
 
-@inline(always)
+@inline
 @overflow(wrap)
 priv fn ct_has_nonempty_param(ct: ContentType, key: str) -> bool {
     let i = ct.params.len()
@@ -1359,7 +1199,7 @@ priv fn ct_has_nonempty_param(ct: ContentType, key: str) -> bool {
     false
 }
 
-@inline(always)
+@inline
 priv fn part_has_name(ct_opt: Option<ContentType>, cd_opt: Option<ContentType>) -> bool {
     if cd_opt is .Some(cd) {
         if ct_has_nonempty_param(cd, "filename") { return true }
@@ -1587,6 +1427,7 @@ priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Opti
         mime_type: .Message,
         bnd_len: 0,
         bnd_first: 0u8,
+        bnd_last: 0u8,
         in_alternative: false,
         parts_seen: 0,
         html_mark: 0,
@@ -1738,11 +1579,13 @@ priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Opti
         let has_mp_bnd_opt = mp_boundary is .Some(_)
         let mp_bnd_len: u64 = 0
         let mp_bnd_first: u8 = 0u8
+        let mp_bnd_last: u8 = 0u8
         if mp_boundary is .Some(b) {
             let bb: [u8] = b
             mp_bnd_len = bb.len()
             if mp_bnd_len > 0 {
                 mp_bnd_first = bb[0]
+                mp_bnd_last = bb[mp_bnd_len - 1]
             }
         }
 
@@ -1833,6 +1676,7 @@ priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Opti
                         mime_type: mclass.mime_type,
                         bnd_len: mp_bnd_len,
                         bnd_first: mp_bnd_first,
+                        bnd_last: mp_bnd_last,
                         in_alternative: parent_f.in_alternative || (mclass.mime_type is .MultipartAlternative),
                         parts_seen: 0,
                         html_mark: html_m,
@@ -1953,6 +1797,7 @@ priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Opti
                     mime_type: .Message,
                     bnd_len: 0,
                     bnd_first: 0u8,
+                    bnd_last: 0u8,
                     in_alternative: false,
                     parts_seen: 0,
                     html_mark: 0,
@@ -2077,6 +1922,7 @@ priv fn run_parser(conf: MessageParser, input: [u8], headers_only: bool) -> Opti
                         mime_type: .Message,
                         bnd_len: 0,
                         bnd_first: 0u8,
+                        bnd_last: 0u8,
                         in_alternative: false,
                         parts_seen: 0,
                         html_mark: 0,
@@ -2576,7 +2422,7 @@ pub fn Message.part_decoded_len(msg: Message, part_id: u64) -> u64 {
 }
 
 /// Resolves a part's declared charset without cloning the parameter string.
-@inline(always)
+@inline
 @overflow(wrap)
 priv fn resolve_part_charset(p: MessagePart) -> (Charset, bool) {
     if p.content_type is .Some(ct) {
@@ -2648,12 +2494,12 @@ pub fn Message.part_text(msg: Message, part_id: u64) -> Option<str> {
 // High-level body & attachment extraction
 // ---------------------------------------------------------------------------
 
-@inline(always)
+@inline
 pub fn Message.text_body_parts(msg: Message) -> [u64] {
     active_entry(msg).text_body.view_of()
 }
 
-@inline(always)
+@inline
 pub fn Message.html_body_parts(msg: Message) -> [u64] {
     active_entry(msg).html_body.view_of()
 }
@@ -2667,7 +2513,7 @@ pub fn Message.html_body_count(msg: Message) -> u64 {
 }
 
 /// Returns the plain-text body at `index`, automatically converting HTML to text when needed.
-@inline(always)
+@inline
 pub fn Message.body_text_at(msg: Message, index: u64) -> Option<str> {
     let ids = msg.text_body_parts()
     if index >= ids.len() { return .None }
@@ -2681,13 +2527,13 @@ pub fn Message.body_text_at(msg: Message, index: u64) -> Option<str> {
 }
 
 /// Returns the primary plain-text body of the message (index 0, with HTML-to-text fallback).
-@inline(always)
+@inline
 pub fn Message.body_text(msg: Message) -> Option<str> {
     msg.body_text_at(0)
 }
 
 /// Returns the HTML body at `index`, automatically wrapping plain text as HTML when needed.
-@inline(always)
+@inline
 pub fn Message.body_html_at(msg: Message, index: u64) -> Option<str> {
     let ids = msg.html_body_parts()
     if index >= ids.len() { return .None }
@@ -2701,7 +2547,7 @@ pub fn Message.body_html_at(msg: Message, index: u64) -> Option<str> {
 }
 
 /// Returns the primary HTML body of the message (index 0, with text-to-HTML fallback).
-@inline(always)
+@inline
 pub fn Message.body_html(msg: Message) -> Option<str> {
     msg.body_html_at(0)
 }

@@ -137,23 +137,6 @@ priv const B64_LUT: [u8; 256] = [
 // Portable SIMD Base64 kernels (`0 unsafe`, AVX2 `u8x32` + WASM32 SIMD128)
 // ---------------------------------------------------------------------------
 
-priv const B64_SIMD_HI_16: [u8; 16] = [
-    0x01u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x08u8, 0x10u8,
-    0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
-]
-priv const B64_SIMD_LO_16: [u8; 16] = [
-    0x0Bu8, 0x03u8, 0x03u8, 0x03u8, 0x03u8, 0x03u8, 0x03u8, 0x03u8,
-    0x03u8, 0x03u8, 0x07u8, 0x15u8, 0x17u8, 0x17u8, 0x17u8, 0x15u8,
-]
-priv const B64_SIMD_ROLL_16: [u8; 16] = [
-    0u8, 16u8, 19u8, 4u8, 191u8, 191u8, 185u8, 185u8,
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-]
-priv const B64_SIMD_PACK_16: [u8; 16] = [
-    2u8, 1u8, 0u8, 6u8, 5u8, 4u8, 10u8, 9u8,
-    8u8, 14u8, 13u8, 12u8, 16u8, 16u8, 16u8, 16u8,
-]
-
 priv const B64_SIMD_HI_32: [u8; 32] = [
     0x01u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x08u8, 0x10u8,
     0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8, 0x01u8,
@@ -179,14 +162,40 @@ priv const B64_SIMD_PACK_32: [u8; 32] = [
     8u8, 14u8, 13u8, 12u8, 16u8, 16u8, 16u8, 16u8,
 ]
 
-priv const B64_SIMD_MADD_16: [i16; 16] = [
-    4096i16, 1i16, 4096i16, 1i16, 4096i16, 1i16, 4096i16, 1i16,
-    4096i16, 1i16, 4096i16, 1i16, 4096i16, 1i16, 4096i16, 1i16,
-]
-priv const B64_SIMD_MADD_8: [i16; 8] = [
-    4096i16, 1i16, 4096i16, 1i16, 4096i16, 1i16, 4096i16, 1i16,
-]
+@inline(always)
+priv fn simd_u8x32_to_u16x16(v: simd<u8, 32>, mut tmp: [u8; 32]) -> simd<u16, 16> {
+    std.simd.u8x32.store(v, mut tmp, 0)
+    std.simd.u16x16.load(tmp, 0)
+}
 
+@inline(always)
+priv fn simd_u16x16_to_u32x8(v: simd<u16, 16>, mut tmp: [u8; 32]) -> simd<u32, 8> {
+    std.simd.u16x16.store(v, mut tmp, 0)
+    std.simd.u32x8.load(tmp, 0)
+}
+
+@inline(always)
+priv fn simd_u32x8_to_u8x32(v: simd<u32, 8>, mut tmp: [u8; 32]) -> simd<u8, 32> {
+    std.simd.u32x8.store(v, mut tmp, 0)
+    std.simd.u8x32.load(tmp, 0)
+}
+
+@inline(always)
+priv fn simd_u8x32_split(v: simd<u8, 32>, mut tmp: [u8; 32]) -> (simd<u8, 16>, simd<u8, 16>) {
+    std.simd.u8x32.store(v, mut tmp, 0)
+    (std.simd.u8x16.load(tmp, 0), std.simd.u8x16.load(tmp, 16))
+}
+
+@inline(always)
+priv fn simd_u8x32_hi16(v: simd<u8, 32>, mut tmp: [u8; 32]) -> simd<u8, 16> {
+    std.simd.u8x32.store(v, mut tmp, 0)
+    std.simd.u8x16.load(tmp, 16)
+}
+
+/// Validates and decodes 32 ASCII Base64 bytes into `(packed_lo12_hi12, err_mask)`.
+/// Uses `u16x16` pair merge + `u32x8` `(w32 << 12) | (w32 >> 16)` (3 insts vs 7 for `i16x16.madd`)
+/// with a caller-local non-escaping scratch buffer hoisted outside the loop (0 inner zero-init loops,
+/// 100% SROA'd to register bitcasts by LLVM).
 @inline(always)
 @overflow(wrap)
 priv fn dec_b64_block32_std(
@@ -198,61 +207,28 @@ priv fn dec_b64_block32_std(
     one_v: simd<u8, 32>,
     mask0f: simd<u8, 32>,
     sh4: simd<u8, 32>,
-    mask_0fc0: simd<i16, 16>,
-    madd_4096_1: simd<i16, 16>,
+    mask_0fc0: simd<u16, 16>,
     shuf_pack: simd<u8, 32>,
-    mut scratch: [u8; 32],
+    mut tmp: [u8; 32],
 ) -> (simd<u8, 32>, simd<u8, 32>) {
     let hi = v >> sh4
     let lo = v & mask0f
     let err = std.simd.u8x32.swizzle(lut_hi, hi) & std.simd.u8x32.swizzle(lut_lo, lo)
     let roll_idx = std.simd.u8x32.select(v == slash_v, one_v, hi)
     let vals = v + std.simd.u8x32.swizzle(lut_roll, roll_idx)
-    std.simd.u8x32.store(vals, mut scratch, 0)
-    let w16 = std.simd.i16x16.load(scratch, 0)
-    let m16 = ((w16 << std.simd.i16x16.splat(6i16)) & mask_0fc0) | (w16 >> std.simd.i16x16.splat(8i16))
-    let m32 = std.simd.i16x16.madd(m16, madd_4096_1)
-    std.simd.i32x8.store(m32, mut scratch, 0)
-    let packed = std.simd.u8x32.swizzle(std.simd.u8x32.load(scratch, 0), shuf_pack)
+    let w16 = simd_u8x32_to_u16x16(vals, mut tmp)
+    let m16 = ((w16 << std.simd.u16x16.splat(6u16)) & mask_0fc0) | (w16 >> std.simd.u16x16.splat(8u16))
+    let w32 = simd_u16x16_to_u32x8(m16, mut tmp)
+    let m32 = (w32 << std.simd.u32x8.splat(12u32)) | (w32 >> std.simd.u32x8.splat(16u32))
+    let packed = std.simd.u8x32.swizzle(simd_u32x8_to_u8x32(m32, mut tmp), shuf_pack)
     (packed, err)
 }
 
-@inline(always)
+/// Out-of-line SIMD decoder for non-CRLF MIME line layouts (76-col LF and 64-col PEM CRLF/LF),
+/// keeping the hot 76-col CRLF loop a pure leaf function in L1i with zero bounds traps.
+@cold
 @overflow(wrap)
-priv fn dec_b64_block16_std(
-    v: simd<u8, 16>,
-    lut_hi: simd<u8, 16>,
-    lut_lo: simd<u8, 16>,
-    lut_roll: simd<u8, 16>,
-    slash_v: simd<u8, 16>,
-    one_v: simd<u8, 16>,
-    mask0f: simd<u8, 16>,
-    sh4: simd<u8, 16>,
-    mask_0fc0: simd<i16, 8>,
-    madd_4096_1: simd<i16, 8>,
-    shuf_pack: simd<u8, 16>,
-    mut scratch: [u8; 32],
-) -> (simd<u8, 16>, simd<u8, 16>) {
-    let hi = v >> sh4
-    let lo = v & mask0f
-    let err = std.simd.u8x16.swizzle(lut_hi, hi) & std.simd.u8x16.swizzle(lut_lo, lo)
-    let roll_idx = std.simd.u8x16.select(v == slash_v, one_v, hi)
-    let vals = v + std.simd.u8x16.swizzle(lut_roll, roll_idx)
-    std.simd.u8x16.store(vals, mut scratch, 0)
-    let w16 = std.simd.i16x8.load(scratch, 0)
-    let m16 = ((w16 << std.simd.i16x8.splat(6i16)) & mask_0fc0) | (w16 >> std.simd.i16x8.splat(8i16))
-    let m32 = std.simd.i16x8.madd(m16, madd_4096_1)
-    std.simd.i32x4.store(m32, mut scratch, 0)
-    let packed = std.simd.u8x16.swizzle(std.simd.u8x16.load(scratch, 0), shuf_pack)
-    (packed, err)
-}
-
-/// Decodes aligned MIME Base64 runs (76-col CRLF/LF, 64-col CRLF/LF, and arbitrary clean blocks)
-/// with all SIMD lookup tables hoisted once into vector registers for the entire body.
-/// Uses pure `u8x32` + `i16x16.madd` (`vpmaddwd`) across 76-col/64-col/32B loops so all constants
-/// stay inside the 16 AVX2 YMM registers with zero spills and a single `.bitmask()` check per line.
-@overflow(wrap)
-priv fn decode_base64_simd_runs(
+priv fn decode_base64_simd_alt_lines(
     input: [u8],
     mut i: u64,
     mut dst: [u8],
@@ -260,6 +236,8 @@ priv fn decode_base64_simd_runs(
 ) {
     let n = input.len()
     let cap = dst.len()
+    let li = i
+    let lw = w
     let scratch: [u8; 32] = [0u8; 32]
     let lut_hi32 = std.simd.u8x32.from_array(B64_SIMD_HI_32)
     let lut_lo32 = std.simd.u8x32.from_array(B64_SIMD_LO_32)
@@ -268,170 +246,204 @@ priv fn decode_base64_simd_runs(
     let one32 = std.simd.u8x32.splat(1u8)
     let mask0f32 = std.simd.u8x32.splat(0x0Fu8)
     let sh4_32 = std.simd.u8x32.splat(4u8)
-    let mask_0fc0_16 = std.simd.i16x16.splat(0x0FC0i16)
-    let madd_32 = std.simd.i16x16.from_array(B64_SIMD_MADD_16)
+    let mask_0fc0 = std.simd.u16x16.splat(0x0FC0u16)
     let shuf32 = std.simd.u8x32.from_array(B64_SIMD_PACK_32)
     let zero32 = std.simd.u8x32.splat(0u8)
 
-    while i < n {
-        while i < n && (input[i] == '\r' || input[i] == '\n') {
-            i += 1
+    while li <= n && n - li >= 77 && lw <= cap && cap - lw >= 64 && input[li + 76] == '\n' {
+        let batch_i = li
+        let batch_w = lw
+        let bad = zero32
+        let lines: u32 = 0u32
+        while lines < 8u32 && li <= n && n - li >= 77 && lw <= cap && cap - lw >= 64 && input[li + 76] == '\n' {
+            let (p0, e0) = dec_b64_block32_std(
+                std.simd.u8x32.load(input, li),
+                lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+            )
+            let (a0, b0) = simd_u8x32_split(p0, mut scratch)
+            std.simd.u8x16.store(a0, mut dst, lw)
+            std.simd.u8x16.store(b0, mut dst, lw + 12)
+            let (p1, e1) = dec_b64_block32_std(
+                std.simd.u8x32.load(input, li + 32),
+                lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+            )
+            let (a1, b1) = simd_u8x32_split(p1, mut scratch)
+            std.simd.u8x16.store(a1, mut dst, lw + 24)
+            std.simd.u8x16.store(b1, mut dst, lw + 36)
+            let (p2, e2) = dec_b64_block32_std(
+                std.simd.u8x32.load(input, li + 44),
+                lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+            )
+            bad = bad | (e0 | e1 | e2)
+            std.simd.u8x16.store(simd_u8x32_hi16(p2, mut scratch), mut dst, lw + 45)
+            lw += 57
+            li += 77
+            lines += 1u32
         }
-        if i >= n { return }
-
-        // Tight hoisted pure-u8x32 SIMD loop for consecutive 76-col CRLF MIME Base64 lines:
-        // 32 (0..32) + 32 (32..64) + overlapping 32 (44..76, writing upper 12B at w+45) = all 76B
-        // (57 decoded bytes). Speculative store after each block frees p0/p1 immediately so live
-        // registers stay within 16 AVX2 YMMs with zero spills; on error, w/i are untouched and
-        // the scalar fallback overwrites dst[w..].
-        if n >= 78 && cap >= 64 {
-            let in_lim = n - 78
-            let out_lim = cap - 64
-            while i <= in_lim && w <= out_lim && std.bytes.load_u16_le(input, i + 76) == 0x0A0Du16 {
-                let (p0, e0) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                std.simd.u8x32.store(p0, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 0), mut dst, w)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 12)
-
-                let (p1, e1) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i + 32),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                let err01 = e0 | e1
-                std.simd.u8x32.store(p1, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 0), mut dst, w + 24)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 36)
-
-                let (p2, e2) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i + 44),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                if ((err01 | e2) != zero32).bitmask() != 0u32 {
-                    break
-                }
-                std.simd.u8x32.store(p2, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 45)
-                w += 57
-                i += 78
-            }
-        }
-
-        // Tight hoisted pure-u8x32 SIMD loop for consecutive 76-col LF MIME Base64 lines
-        if n >= 77 && cap >= 64 {
-            let in_lim = n - 77
-            let out_lim = cap - 64
-            while i <= in_lim && w <= out_lim && input[i + 76] == '\n' {
-                let (p0, e0) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                std.simd.u8x32.store(p0, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 0), mut dst, w)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 12)
-
-                let (p1, e1) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i + 32),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                let err01 = e0 | e1
-                std.simd.u8x32.store(p1, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 0), mut dst, w + 24)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 36)
-
-                let (p2, e2) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i + 44),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                if ((err01 | e2) != zero32).bitmask() != 0u32 {
-                    break
-                }
-                std.simd.u8x32.store(p2, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 45)
-                w += 57
-                i += 77
-            }
-        }
-
-        // Tight hoisted SIMD loop for consecutive 64-col CRLF/LF PEM Base64 lines
-        if n >= 65 && cap >= 52 {
-            let in_lim = n - 65
-            let out_lim = cap - 52
-            while i <= in_lim && w <= out_lim && (input[i + 64] == '\n' || (i + 66 <= n && std.bytes.load_u16_le(input, i + 64) == 0x0A0Du16)) {
-                let (p0, e0) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                std.simd.u8x32.store(p0, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 0), mut dst, w)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 12)
-
-                let (p1, e1) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i + 32),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                if ((e0 | e1) != zero32).bitmask() != 0u32 {
-                    break
-                }
-                std.simd.u8x32.store(p1, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 0), mut dst, w + 24)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 36)
-                w += 48
-                i += if input[i + 64] == '\r' { 66 } else { 65 }
-            }
-        }
-
-        // Generic clean 32-byte and 16-byte SIMD chunks (trailing partial lines & unwrapped Base64)
-        let progressed = false
-        if n >= 32 && cap >= 28 {
-            let in_lim = n - 32
-            let out_lim = cap - 28
-            while i <= in_lim && w <= out_lim {
-                let (p0, e0) = dec_b64_block32_std(
-                    std.simd.u8x32.load(input, i),
-                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0_16, madd_32, shuf32, mut scratch,
-                )
-                if (e0 != zero32).bitmask() != 0u32 { break }
-                std.simd.u8x32.store(p0, mut scratch, 0)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 0), mut dst, w)
-                std.simd.u8x16.store(std.simd.u8x16.load(scratch, 16), mut dst, w + 12)
-                w += 24
-                i += 32
-                progressed = true
-            }
-        }
-        if n >= 16 && cap >= 16 && i <= n - 16 && w <= cap - 16 {
-            let lut_hi16 = std.simd.u8x16.from_array(B64_SIMD_HI_16)
-            let lut_lo16 = std.simd.u8x16.from_array(B64_SIMD_LO_16)
-            let lut_roll16 = std.simd.u8x16.from_array(B64_SIMD_ROLL_16)
-            let slash16 = std.simd.u8x16.splat('/')
-            let one16 = std.simd.u8x16.splat(1u8)
-            let mask0f16 = std.simd.u8x16.splat(0x0Fu8)
-            let sh4_16 = std.simd.u8x16.splat(4u8)
-            let mask_0fc0_8 = std.simd.i16x8.splat(0x0FC0i16)
-            let madd_16 = std.simd.i16x8.from_array(B64_SIMD_MADD_8)
-            let shuf16 = std.simd.u8x16.from_array(B64_SIMD_PACK_16)
-            let zero16 = std.simd.u8x16.splat(0u8)
-            let in_lim = n - 16
-            let out_lim = cap - 16
-            while i <= in_lim && w <= out_lim {
-                let (p0, e0) = dec_b64_block16_std(
-                    std.simd.u8x16.load(input, i),
-                    lut_hi16, lut_lo16, lut_roll16, slash16, one16, mask0f16, sh4_16, mask_0fc0_8, madd_16, shuf16, mut scratch,
-                )
-                if (e0 != zero16).bitmask() != 0u32 { break }
-                std.simd.u8x16.store(p0, mut dst, w)
-                w += 12
-                i += 16
-                progressed = true
-            }
-        }
-        if !progressed || i >= n || (input[i] != '\r' && input[i] != '\n') {
+        if (bad != zero32).bitmask() != 0u32 {
+            i = batch_i
+            w = batch_w
             return
         }
     }
+    while li <= n && n - li >= 65 && lw <= cap && cap - lw >= 52 {
+        let eol = input[li + 64]
+        let step: u64 = if eol == '\n' {
+            65
+        } else if eol == '\r' && n - li >= 66 && input[li + 65] == '\n' {
+            66
+        } else {
+            break
+        }
+        let batch_i = li
+        let batch_w = lw
+        let bad = zero32
+        let lines: u32 = 0u32
+        let cur_step = step
+        while lines < 8u32 && li <= n && n - li >= 65 && lw <= cap && cap - lw >= 52 {
+            if lines > 0u32 {
+                let b64 = input[li + 64]
+                if b64 == '\n' {
+                    cur_step = 65
+                } else if b64 == '\r' && n - li >= 66 && input[li + 65] == '\n' {
+                    cur_step = 66
+                } else {
+                    break
+                }
+            }
+            let (p0, e0) = dec_b64_block32_std(
+                std.simd.u8x32.load(input, li),
+                lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+            )
+            let (a0, b0) = simd_u8x32_split(p0, mut scratch)
+            std.simd.u8x16.store(a0, mut dst, lw)
+            std.simd.u8x16.store(b0, mut dst, lw + 12)
+            let (p1, e1) = dec_b64_block32_std(
+                std.simd.u8x32.load(input, li + 32),
+                lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+            )
+            bad = bad | (e0 | e1)
+            let (a1, b1) = simd_u8x32_split(p1, mut scratch)
+            std.simd.u8x16.store(a1, mut dst, lw + 24)
+            std.simd.u8x16.store(b1, mut dst, lw + 36)
+            lw += 48
+            li += cur_step
+            lines += 1u32
+        }
+        if (bad != zero32).bitmask() != 0u32 {
+            i = batch_i
+            w = batch_w
+            return
+        }
+    }
+    i = li
+    w = lw
+}
+
+/// Pure leaf SIMD decoder for MIME Base64 (76-col CRLF primary loop + generic 32B chunks):
+/// hoists all 10 `u8x32` lookup constants into AVX2 YMM registers (zero spills), keeps `dst`
+/// non-escaping with local cursor span proofs (0 inner-loop bounds traps), and batches 8 lines
+/// (456 decoded bytes) per `.bitmask()` error check. Returns `true` if caller should invoke
+/// `@cold decode_base64_simd_alt_lines` for a 76-col LF or 64-col PEM layout.
+@overflow(wrap)
+priv fn decode_base64_simd_runs(
+    input: [u8],
+    mut i: u64,
+    mut dst: [u8],
+    mut w: u64,
+) -> bool {
+    let n = input.len()
+    let cap = dst.len()
+    let li = i
+    let lw = w
+    let scratch: [u8; 32] = [0u8; 32]
+    let lut_hi32 = std.simd.u8x32.from_array(B64_SIMD_HI_32)
+    let lut_lo32 = std.simd.u8x32.from_array(B64_SIMD_LO_32)
+    let lut_roll32 = std.simd.u8x32.from_array(B64_SIMD_ROLL_32)
+    let slash32 = std.simd.u8x32.splat('/')
+    let one32 = std.simd.u8x32.splat(1u8)
+    let mask0f32 = std.simd.u8x32.splat(0x0Fu8)
+    let sh4_32 = std.simd.u8x32.splat(4u8)
+    let mask_0fc0 = std.simd.u16x16.splat(0x0FC0u16)
+    let shuf32 = std.simd.u8x32.from_array(B64_SIMD_PACK_32)
+    let zero32 = std.simd.u8x32.splat(0u8)
+    let try_alt = false
+
+    while li < n {
+        while li < n && (input[li] == '\r' || input[li] == '\n') {
+            li += 1
+        }
+        if li >= n { break }
+
+        // Primary tight hoisted pure-u8x32 loop for consecutive 76-col CRLF MIME Base64 lines:
+        // batches up to 8 lines (456 decoded bytes) per `.bitmask()` check; rolls back batch on error.
+        while li <= n && n - li >= 78 && lw <= cap && cap - lw >= 64 && input[li + 76] == '\r' && input[li + 77] == '\n' {
+            let batch_i = li
+            let batch_w = lw
+            let bad = zero32
+            let lines: u32 = 0u32
+            while lines < 8u32 && li <= n && n - li >= 78 && lw <= cap && cap - lw >= 64 && input[li + 76] == '\r' && input[li + 77] == '\n' {
+                let (p0, e0) = dec_b64_block32_std(
+                    std.simd.u8x32.load(input, li),
+                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+                )
+                let (a0, b0) = simd_u8x32_split(p0, mut scratch)
+                std.simd.u8x16.store(a0, mut dst, lw)
+                std.simd.u8x16.store(b0, mut dst, lw + 12)
+                let (p1, e1) = dec_b64_block32_std(
+                    std.simd.u8x32.load(input, li + 32),
+                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+                )
+                let (a1, b1) = simd_u8x32_split(p1, mut scratch)
+                std.simd.u8x16.store(a1, mut dst, lw + 24)
+                std.simd.u8x16.store(b1, mut dst, lw + 36)
+                let (p2, e2) = dec_b64_block32_std(
+                    std.simd.u8x32.load(input, li + 44),
+                    lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+                )
+                bad = bad | (e0 | e1 | e2)
+                std.simd.u8x16.store(simd_u8x32_hi16(p2, mut scratch), mut dst, lw + 45)
+                lw += 57
+                li += 78
+                lines += 1u32
+            }
+            if (bad != zero32).bitmask() != 0u32 {
+                i = batch_i
+                w = batch_w
+                return false
+            }
+        }
+
+        // Hand off rare 76-col LF or 64-col PEM layouts to cold caller helper (keeps `dst` non-escaping)
+        if (li <= n && n - li >= 77 && input[li + 76] == '\n')
+            || (li <= n && n - li >= 65 && (input[li + 64] == '\n' || (n - li >= 66 && input[li + 64] == '\r' && input[li + 65] == '\n')))
+        {
+            try_alt = true
+            break
+        }
+
+        // Generic clean 32-byte SIMD chunks (trailing partial lines & unwrapped Base64)
+        let progressed = false
+        while li <= n && n - li >= 32 && lw <= cap && cap - lw >= 28 {
+            let (p0, e0) = dec_b64_block32_std(
+                std.simd.u8x32.load(input, li),
+                lut_hi32, lut_lo32, lut_roll32, slash32, one32, mask0f32, sh4_32, mask_0fc0, shuf32, mut scratch,
+            )
+            if (e0 != zero32).bitmask() != 0u32 { break }
+            let (a0, b0) = simd_u8x32_split(p0, mut scratch)
+            std.simd.u8x16.store(a0, mut dst, lw)
+            std.simd.u8x16.store(b0, mut dst, lw + 12)
+            lw += 24
+            li += 32
+            progressed = true
+        }
+        if !progressed || li >= n || (input[li] != '\r' && input[li] != '\n') {
+            break
+        }
+    }
+    i = li
+    w = lw
+    try_alt
 }
 
 /// Decodes MIME Base64 (RFC 2045) tolerantly: skips whitespace/line breaks and stray invalid bytes,
@@ -457,8 +469,13 @@ pub fn decode_base64_checked(input: [u8]) -> (Vec<u8>, bool) {
 
         while i < n {
             if count == 0u32 {
-                if n - i >= 16 {
-                    decode_base64_simd_runs(input, mut i, mut dst, mut w)
+                if n - i >= 32 {
+                    if decode_base64_simd_runs(input, mut i, mut dst, mut w) {
+                        decode_base64_simd_alt_lines(input, mut i, mut dst, mut w)
+                        if i < n && n - i >= 32 {
+                            let _ = decode_base64_simd_runs(input, mut i, mut dst, mut w)
+                        }
+                    }
                     if i >= n { break }
                 }
                 // Fast 4-byte LUT loop directly into `dst[w..]` for short/unpadded/partial chunks
@@ -560,9 +577,36 @@ pub fn decode_base64(input: [u8]) -> Vec<u8> {
 // Quoted-Printable decoder (RFC 2045 Section 6.7, fault-tolerant)
 // ---------------------------------------------------------------------------
 
+@cold
+@overflow(wrap)
+priv fn qp_handle_slow_eq(input: [u8], mut i: u64, mut dst: [u8], mut w: u64, mut malformed: bool) {
+    let n = input.len()
+    let dn = dst.len()
+    let j = i + 1
+    while j < n && is_blank(input[j]) {
+        j += 1
+    }
+    if j < n && input[j] == '\r' && j + 1 < n && input[j + 1] == '\n' {
+        i = j + 2
+    } else if j < n && input[j] == '\n' {
+        i = j + 1
+    } else if j == n {
+        malformed = true
+        i = n
+    } else {
+        if w < dn {
+            dst[w] = '='
+            w += 1
+        }
+        malformed = true
+        i += 1
+    }
+}
+
 /// Decodes Quoted-Printable (RFC 2045) tolerantly, handling soft line breaks (`=\r\n`, `=\n`,
-/// trailing blanks before EOL) and `=XX` hex escapes. Uses fused `u8x32` SIMD load-scan-store
-/// directly into a pre-sized output buffer with hoisted limits and direct bounce to `=XX`/`=\r\n`.
+/// trailing blanks before EOL) and `=XX` hex escapes. Uses a single compact `u8x16` SIMD
+/// load-scan-store loop with inline `=XX`/`=\r\n` cluster decoding (maps 1:1 to XMM & WASM SIMD128,
+/// avoids 32-byte split-line over-stores on short accented runs, and never bounces to an outer loop).
 @overflow(wrap)
 pub fn decode_quoted_printable_checked(input: [u8]) -> (Vec<u8>, bool) {
     let n = input.len()
@@ -574,28 +618,35 @@ pub fn decode_quoted_printable_checked(input: [u8]) -> (Vec<u8>, bool) {
         return (input.to_vec(), false)
     }
     let out: Vec<u8> = Vec.zeroed_u8(n)
-    if first_eq > 0 {
+    let start_pos: u64 = if first_eq >= 16 {
         out.copy_from_slice(0, input, 0, first_eq)
+        first_eq
+    } else {
+        0
     }
     let malformed = false
-    let w = first_eq
+    let w = start_pos
     {
         let dst: [u8] = out.view_of_mut()
-        let dn = dst.len()
-        let eq32 = std.simd.u8x32.splat('=')
-        let has32 = n >= 32 && dn >= 32
-        let in_lim32: u64 = if has32 { n - 32 } else { 0 }
-        let out_lim32: u64 = if has32 { dn - 32 } else { 0 }
-        let has16 = n >= 16 && dn >= 16
-        let in_lim16: u64 = if has16 { n - 16 } else { 0 }
-        let out_lim16: u64 = if has16 { dn - 16 } else { 0 }
-        let has3 = n >= 3
-        let lim2: u64 = if has3 { n - 3 } else { 0 }
-        let i = first_eq
+        let eq16 = std.simd.u8x16.splat('=')
+        let i = start_pos
+
         while i < n {
-            // Fast cluster loop for consecutive `=XX=YY` UTF-8 escapes and `=\r\n` soft breaks
-            if has3 {
-                while i <= lim2 && w < dn && input[i] == '=' {
+            // Single compact `u8x16` SIMD hot loop with dominating span proofs (0 inner bounds traps)
+            while i <= n && n - i >= 16 && w <= dst.len() && dst.len() - w >= 16 {
+                let chunk = std.simd.u8x16.load(input, i)
+                let mask = (chunk == eq16).bitmask()
+                std.simd.u8x16.store(chunk, mut dst, w)
+                if mask == 0u32 {
+                    i += 16
+                    w += 16
+                    continue
+                }
+                let adv = mask.trailing_zeros().to_u64()
+                i += adv
+                w += adv
+                let fast_ok = true
+                while i <= n && n - i >= 3 && w < dst.len() && input[i] == '=' {
                     let c1 = input[i + 1]
                     let c2 = input[i + 2]
                     let hi = std.enc.HEX_VALUES[c1.to_u64()]
@@ -607,95 +658,39 @@ pub fn decode_quoted_printable_checked(input: [u8]) -> (Vec<u8>, bool) {
                     } else if c1 == '\r' && c2 == '\n' {
                         i += 3
                     } else {
+                        fast_ok = false
                         break
                     }
+                }
+                if !fast_ok {
+                    break
                 }
             }
             if i >= n { break }
-            // Handle non-fast '=' (soft break with blanks/LF, EOF, or malformed literal '=')
+            // Tail (`< 16` bytes remaining) or rare non-fast `=` (`=\n`, `= \r\n`, malformed)
             if input[i] == '=' {
-                let j = i + 1
-                while j < n && is_blank(input[j]) {
-                    j += 1
-                }
-                if j < n && input[j] == '\r' && j + 1 < n && input[j + 1] == '\n' {
-                    i = j + 2
-                } else if j < n && input[j] == '\n' {
-                    i = j + 1
-                } else if j == n {
-                    malformed = true
-                    break
-                } else {
-                    if w < dn {
-                        dst[w] = '='
+                if i <= n && n - i >= 3 && w < dst.len() {
+                    let c1 = input[i + 1]
+                    let c2 = input[i + 2]
+                    let hi = std.enc.HEX_VALUES[c1.to_u64()]
+                    let lo = std.enc.HEX_VALUES[c2.to_u64()]
+                    if ((hi | lo) & 0xF0u8) == 0u8 {
+                        dst[w] = (hi << 4u8) | lo
                         w += 1
-                    }
-                    malformed = true
-                    i += 1
-                }
-                if i >= n { break }
-                if input[i] == '=' { continue }
-            }
-            // Fused 32-byte SIMD scan + direct store + inline `=XX`/`=\r\n` cluster decode
-            // (stays inside the tight u8x32 hot loop without bouncing to outer loop on 99.9% of escapes)
-            if has32 && i <= in_lim32 && w <= out_lim32 {
-                while i <= in_lim32 && w <= out_lim32 {
-                    let chunk = std.simd.u8x32.load(input, i)
-                    let mask = (chunk == eq32).bitmask()
-                    std.simd.u8x32.store(chunk, mut dst, w)
-                    if mask == 0u32 {
-                        i += 32
-                        w += 32
+                        i += 3
+                        continue
+                    } else if c1 == '\r' && c2 == '\n' {
+                        i += 3
                         continue
                     }
-                    let adv = mask.trailing_zeros().to_u64()
-                    i += adv
-                    w += adv
-                    let fast_ok = true
-                    while i <= lim2 && w < dn && input[i] == '=' {
-                        let c1 = input[i + 1]
-                        let c2 = input[i + 2]
-                        let hi = std.enc.HEX_VALUES[c1.to_u64()]
-                        let lo = std.enc.HEX_VALUES[c2.to_u64()]
-                        if ((hi | lo) & 0xF0u8) == 0u8 {
-                            dst[w] = (hi << 4u8) | lo
-                            w += 1
-                            i += 3
-                        } else if c1 == '\r' && c2 == '\n' {
-                            i += 3
-                        } else {
-                            fast_ok = false
-                            break
-                        }
-                    }
-                    if !fast_ok || (i < n && input[i] == '=') {
-                        break
-                    }
                 }
-                if i >= n { break }
-                if input[i] == '=' { continue }
-            }
-            // 16-byte SIMD step for final 16..31 bytes
-            if has16 && i <= in_lim16 && w <= out_lim16 {
-                let eq16 = std.simd.u8x16.splat('=')
-                let chunk16 = std.simd.u8x16.load(input, i)
-                let mask16 = (chunk16 == eq16).bitmask()
-                std.simd.u8x16.store(chunk16, mut dst, w)
-                if mask16 == 0u32 {
-                    i += 16
-                    w += 16
-                } else {
-                    let adv = mask16.trailing_zeros().to_u64()
-                    i += adv
-                    w += adv
-                    continue
+                qp_handle_slow_eq(input, mut i, mut dst, mut w, mut malformed)
+            } else {
+                while i < n && w < dst.len() && input[i] != '=' {
+                    dst[w] = input[i]
+                    w += 1
+                    i += 1
                 }
-            }
-            // Scalar tail for the final < 16 bytes
-            while i < n && w < dn && input[i] != '=' {
-                dst[w] = input[i]
-                w += 1
-                i += 1
             }
         }
     }
@@ -710,7 +705,7 @@ pub fn decode_quoted_printable(input: [u8]) -> Vec<u8> {
 }
 
 /// Decodes body bytes according to the given transfer [[Encoding]].
-@inline(always)
+@inline
 pub fn Encoding.decode_checked(enc: Encoding, input: [u8]) -> (Vec<u8>, bool) {
     match enc {
         .Base64 => decode_base64_checked(input),
@@ -719,7 +714,7 @@ pub fn Encoding.decode_checked(enc: Encoding, input: [u8]) -> (Vec<u8>, bool) {
     }
 }
 
-@inline(always)
+@inline
 pub fn Encoding.decode(enc: Encoding, input: [u8]) -> Vec<u8> {
     let (out, _) = enc.decode_checked(input)
     out
@@ -791,7 +786,6 @@ priv struct EncodedWordSpan {
 }
 
 /// Scans an RFC 2047 encoded-word header + closing `?=` without allocating.
-@inline(always)
 @overflow(wrap)
 priv fn scan_encoded_word_at(input: [u8], pos: u64, lim: u64) -> Option<EncodedWordSpan> {
     let end = if lim <= input.len() { lim } else { input.len() }
@@ -896,61 +890,7 @@ priv fn scan_encoded_word_at(input: [u8], pos: u64, lim: u64) -> Option<EncodedW
     })
 }
 
-/// Zero-allocation stack decoder for clean short RFC 2047 Base64 encoded-words (`<= 64` bytes -> `<= 48` decoded).
-@inline(always)
-@overflow(wrap)
-priv fn decode_ew_b64_stack48(src: [u8], mut dst: [u8; 48]) -> Option<u64> {
-    let n = src.len()
-    if n == 0 { return .Some(0) }
-    if n < 4 || n > 64 || (n & 3) != 0 { return .None }
-    let w: u64 = 0
-    let i: u64 = 0
-    let in_lim = n - 4
-    while i < in_lim && w <= 45 {
-        let v0 = B64_LUT[src[i].to_u64()]
-        let v1 = B64_LUT[src[i + 1].to_u64()]
-        let v2 = B64_LUT[src[i + 2].to_u64()]
-        let v3 = B64_LUT[src[i + 3].to_u64()]
-        if ((v0 | v1 | v2 | v3) & 0xC0u8) != 0u8 { return .None }
-        let triple: u32 = (v0.to_u32() << 18u32)
-            | (v1.to_u32() << 12u32)
-            | (v2.to_u32() << 6u32)
-            | v3.to_u32()
-        dst[w] = ((triple >> 16u32) & 0xFFu32).to_u8()
-        dst[w + 1] = ((triple >> 8u32) & 0xFFu32).to_u8()
-        dst[w + 2] = (triple & 0xFFu32).to_u8()
-        w += 3
-        i += 4
-    }
-    if i != in_lim || w > 45 { return .None }
-    let b0 = B64_LUT[src[i].to_u64()]
-    let b1 = B64_LUT[src[i + 1].to_u64()]
-    let b2 = B64_LUT[src[i + 2].to_u64()]
-    let b3 = B64_LUT[src[i + 3].to_u64()]
-    if ((b0 | b1) & 0xC0u8) != 0u8 { return .None }
-    if ((b2 | b3) & 0xC0u8) == 0u8 {
-        let t: u32 = (b0.to_u32() << 18u32) | (b1.to_u32() << 12u32) | (b2.to_u32() << 6u32) | b3.to_u32()
-        dst[w] = ((t >> 16u32) & 0xFFu32).to_u8()
-        dst[w + 1] = ((t >> 8u32) & 0xFFu32).to_u8()
-        dst[w + 2] = (t & 0xFFu32).to_u8()
-        return .Some(w + 3)
-    }
-    if b2 == B64_PAD && b3 == B64_PAD {
-        let t: u32 = (b0.to_u32() << 6u32) | b1.to_u32()
-        dst[w] = ((t >> 4u32) & 0xFFu32).to_u8()
-        return .Some(w + 1)
-    }
-    if b2 < 64u8 && b3 == B64_PAD {
-        let t: u32 = (b0.to_u32() << 12u32) | (b1.to_u32() << 6u32) | b2.to_u32()
-        dst[w] = ((t >> 10u32) & 0xFFu32).to_u8()
-        dst[w + 1] = ((t >> 2u32) & 0xFFu32).to_u8()
-        return .Some(w + 2)
-    }
-    .None
-}
-
 /// Zero-allocation stack decoder for clean RFC 2047 Base64 encoded-words (`<= 168` bytes).
-@inline(always)
 @overflow(wrap)
 priv fn decode_ew_b64_stack(src: [u8], mut dst: [u8; 128]) -> Option<u64> {
     let n = src.len()
@@ -1002,42 +942,7 @@ priv fn decode_ew_b64_stack(src: [u8], mut dst: [u8; 128]) -> Option<u64> {
     .None
 }
 
-/// Zero-allocation stack decoder for clean short RFC 2047 Q-encoded words (`<= 48` bytes, no CR/LF).
-@inline(always)
-@overflow(wrap)
-priv fn decode_ew_q_stack48(src: [u8], mut dst: [u8; 48]) -> Option<u64> {
-    let n = src.len()
-    if n > 48 { return .None }
-    let i: u64 = 0
-    let w: u64 = 0
-    while i < n && w < 48 {
-        let b = src[i]
-        if b == '_' {
-            dst[w] = ' '
-            w += 1
-            i += 1
-        } else if b == '=' {
-            if i + 2 >= n { return .None }
-            let hi = std.enc.HEX_VALUES[src[i + 1].to_u64()]
-            let lo = std.enc.HEX_VALUES[src[i + 2].to_u64()]
-            if ((hi | lo) & 0xF0u8) != 0u8 { return .None }
-            dst[w] = (hi << 4u8) | lo
-            w += 1
-            i += 3
-        } else if b == '\r' || b == '\n' {
-            return .None
-        } else {
-            dst[w] = b
-            w += 1
-            i += 1
-        }
-    }
-    if i < n { return .None }
-    .Some(w)
-}
-
 /// Zero-allocation stack decoder for clean RFC 2047 Q-encoded words (`<= 128` bytes, no CR/LF).
-@inline(always)
 @overflow(wrap)
 priv fn decode_ew_q_stack(src: [u8], mut dst: [u8; 128]) -> Option<u64> {
     let n = src.len()
@@ -1081,13 +986,7 @@ priv fn decode_encoded_word_payload(input: [u8], span: EncodedWordSpan, mut dst:
     if pay_start > pay_end { return false }
     let pay_len = pay_end - pay_start
     if span.enc_byte == 'Q' {
-        if pay_len <= 48 {
-            let tmp48: [u8; 48] = [0u8; 48]
-            if decode_ew_q_stack48(input[pay_start..pay_end], mut tmp48) is .Some(written) {
-                if written <= 48 { dst.push_bytes(tmp48[0..written]) }
-                return true
-            }
-        } else if pay_len <= 128 {
+        if pay_len <= 128 {
             let tmp: [u8; 128] = [0u8; 128]
             if decode_ew_q_stack(input[pay_start..pay_end], mut tmp) is .Some(written) {
                 if written <= 128 { dst.push_bytes(tmp[0..written]) }
@@ -1143,19 +1042,11 @@ priv fn decode_encoded_word_payload(input: [u8], span: EncodedWordSpan, mut dst:
     }
 
     // Fast stack LUT path for clean standard-padded RFC 2047 Base64 encoded-words (<= 168 bytes)
-    if pay_len >= 4 && (pay_len & 3) == 0 {
-        if pay_len <= 64 {
-            let tmp48: [u8; 48] = [0u8; 48]
-            if decode_ew_b64_stack48(input[pay_start..pay_end], mut tmp48) is .Some(written) {
-                if written <= 48 { dst.push_bytes(tmp48[0..written]) }
-                return true
-            }
-        } else if pay_len <= 168 {
-            let tmp: [u8; 128] = [0u8; 128]
-            if decode_ew_b64_stack(input[pay_start..pay_end], mut tmp) is .Some(written) {
-                if written <= 128 { dst.push_bytes(tmp[0..written]) }
-                return true
-            }
+    if pay_len >= 4 && pay_len <= 168 && (pay_len & 3) == 0 {
+        let tmp: [u8; 128] = [0u8; 128]
+        if decode_ew_b64_stack(input[pay_start..pay_end], mut tmp) is .Some(written) {
+            if written <= 128 { dst.push_bytes(tmp[0..written]) }
+            return true
         }
     }
 
@@ -1321,7 +1212,7 @@ priv fn push_unfolded_ws(mut out: str, bytes: [u8], start: u64, end: u64) {
 }
 
 /// Fast-path check: does `raw[s..e]` contain `"=?"`?
-@inline(always)
+@inline
 @overflow(wrap)
 priv fn has_encoded_word_marker(raw: [u8], s: u64, e: u64) -> bool {
     let end = if e <= raw.len() { e } else { raw.len() }
@@ -1338,14 +1229,13 @@ priv fn has_encoded_word_marker(raw: [u8], s: u64, e: u64) -> bool {
 }
 
 /// Unfolds `raw[s..e]` (already trimmed and known to contain no `=?` encoded-words) in chunks.
-@inline(always)
 @overflow(wrap)
-priv fn unfold_plain_trimmed_utf8(raw: [u8], src_str: str, src_valid: bool, s: u64, e: u64) -> str {
+priv fn unfold_plain_trimmed(raw: [u8], s: u64, e: u64) -> str {
     let end = if e <= raw.len() { e } else { raw.len() }
     if s >= end { return "" }
     let first_nl = std.bytes.find_byte2(raw, s, end, '\r', '\n')
     if first_nl >= end {
-        return slice_known_utf8(raw, src_str, src_valid, s, end)
+        return from_utf8_lossy(raw[s..end])
     }
     let buf = std.bytes.Bytes.with_capacity(end - s)
     let i = s
@@ -1379,7 +1269,7 @@ priv fn unfold_plain_trimmed_utf8(raw: [u8], src_str: str, src_valid: bool, s: u
     std.bytes.Bytes.into_str_lossy(move buf)
 }
 
-@inline(always)
+@inline
 @overflow(wrap)
 priv fn resolve_ew_charset(cs: [u8]) -> Charset {
     if cs.len() == 5
@@ -1461,9 +1351,9 @@ priv fn push_unfolded_plain_bytes(mut buf: std.bytes.Bytes, raw: [u8], s: u64, e
     }
 }
 
-/// Internal bounded RFC 2047 decoder with optional pre-validated `src_str` for zero-revalidation slicing.
+/// Internal bounded RFC 2047 decoder for slices already bounded to a single header field.
 @overflow(wrap)
-priv fn decode_rfc2047_bounded_utf8(raw: [u8], src_str: str, src_valid: bool) -> str {
+priv fn decode_rfc2047_bounded(raw: [u8]) -> str {
     let n = raw.len()
     let (s, e0) = trim_fws_range(raw, 0, n)
     let e = if e0 <= n { e0 } else { n }
@@ -1491,29 +1381,15 @@ priv fn decode_rfc2047_bounded_utf8(raw: [u8], src_str: str, src_valid: bool) ->
             if span.end_pos == e && span_utf8 && pay_ok {
                 let pay_len = span.pay_end - span.pay_start
                 let pay_slice = raw[span.pay_start..span.pay_end]
-                if span.enc_byte == 'B' && pay_len >= 4 && (pay_len & 3) == 0 {
-                    if pay_len <= 64 {
-                        let tmp48: [u8; 48] = [0u8; 48]
-                        if decode_ew_b64_stack48(pay_slice, mut tmp48) is .Some(written) {
-                            if written <= 48 { return std.text.from_utf8_lossy(tmp48[0..written]) }
-                        }
-                    } else if pay_len <= 168 {
-                        let tmp: [u8; 128] = [0u8; 128]
-                        if decode_ew_b64_stack(pay_slice, mut tmp) is .Some(written) {
-                            if written <= 128 { return std.text.from_utf8_lossy(tmp[0..written]) }
-                        }
+                if span.enc_byte == 'B' && pay_len >= 4 && pay_len <= 168 && (pay_len & 3) == 0 {
+                    let tmp: [u8; 128] = [0u8; 128]
+                    if decode_ew_b64_stack(pay_slice, mut tmp) is .Some(written) {
+                        if written <= 128 { return std.text.from_utf8_lossy(tmp[0..written]) }
                     }
-                } else if span.enc_byte == 'Q' {
-                    if pay_len <= 48 {
-                        let tmp48: [u8; 48] = [0u8; 48]
-                        if decode_ew_q_stack48(pay_slice, mut tmp48) is .Some(written) {
-                            if written <= 48 { return std.text.from_utf8_lossy(tmp48[0..written]) }
-                        }
-                    } else if pay_len <= 128 {
-                        let tmp: [u8; 128] = [0u8; 128]
-                        if decode_ew_q_stack(pay_slice, mut tmp) is .Some(written) {
-                            if written <= 128 { return std.text.from_utf8_lossy(tmp[0..written]) }
-                        }
+                } else if span.enc_byte == 'Q' && pay_len <= 128 {
+                    let tmp: [u8; 128] = [0u8; 128]
+                    if decode_ew_q_stack(pay_slice, mut tmp) is .Some(written) {
+                        if written <= 128 { return std.text.from_utf8_lossy(tmp[0..written]) }
                     }
                 }
                 let buf = std.bytes.Bytes.with_capacity(pay_len)
@@ -1533,7 +1409,7 @@ priv fn decode_rfc2047_bounded_utf8(raw: [u8], src_str: str, src_valid: bool) ->
         }
     } else if !has_encoded_word_marker(raw, s, e) {
         // Zero-overhead fast path when there is no "=?" marker at all
-        return unfold_plain_trimmed_utf8(raw, src_str, src_valid, s, e)
+        return unfold_plain_trimmed(raw, s, e)
     }
 
     if !has_ew_buf {
@@ -1703,12 +1579,6 @@ priv fn decode_rfc2047_bounded_utf8(raw: [u8], src_str: str, src_valid: bool) ->
         let _ = cs.decode_append(ew_buf.view_of(), mut out)
     }
     out
-}
-
-/// Internal bounded RFC 2047 decoder for slices already bounded to a single header field.
-@inline(always)
-priv fn decode_rfc2047_bounded(raw: [u8]) -> str {
-    decode_rfc2047_bounded_utf8(raw, "", false)
 }
 
 /// Unfolds an unstructured header field value and decodes all RFC 2047 encoded-words (`=?charset?B|Q?...?=`).

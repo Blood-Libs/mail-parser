@@ -627,6 +627,13 @@ priv fn parse_date_bytes_bounded(raw: [u8]) -> Option<DateTime> {
             }
         }
     }
+    parse_date_bytes_medium(raw)
+}
+
+@cold
+@overflow(wrap)
+priv fn parse_date_bytes_medium(raw: [u8]) -> Option<DateTime> {
+    let lim = raw.len()
     let i: u64 = 0
     while i < lim && is_ascii_ws(raw[i]) { i += 1 }
     // Optional `Dow, `

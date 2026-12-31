@@ -2,6 +2,26 @@
 
 All notable changes to `mail_parser` are documented in this file.
 
+## [0.2.4] - 2026-12-31
+
+### Performance
+- **Eliminated `v0.2.3` native x86-64 code-bloat and i-cache/spill regressions (`parser.blood`, `headers.blood`, `transfer.blood`, `datetime.blood`, `types.blood`, `charset.blood`):**
+  - Removed `@inline(always)` from 35+ non-trivial functions (`find_nl_dash_dash`, `intern_ct_lower`, `classify_mime`, `scan_encoded_word_at`, `decode_ew_*`, `read_rec_tok`, `delimiter_at_line_after_dd`, `match_canonical_text_ct_tag`, `resolve_part_charset`, `slice_known_utf8`, etc.), reducing `alwaysinline` IR functions from `81` to `19` and total native LLVM IR from `222,053` to `209,920` lines (smaller than `v0.2.2`'s `210,269`).
+  - Removed `slice_known_utf8` and `*_utf8` parser duplicates (which called out-of-line `std.rt.str_slice_v2` with double boundary checks + deep byte copy while bloating IR across 20+ call sites), restoring direct `std.text.from_utf8_lossy` with inline ASCII fast path and SSO packing.
+- **Compact flat-`match` `parse_header_block` (`parser.blood`):**
+  - Replaced 13 duplicated `headers.push(Header { ... })` blocks and 3× inlined `std.bytes.find_byte` calls with a compact `classify_hot_header_tag` (`1..=11`), inline hoisted-`u8x32` `:`/`\n` scanning (`0` scanner bounds traps), a single flat `match htag` initializing `HeaderValue` once (`0` 312-byte `HeaderValue` temp copies, `1` 408-byte `Header` push), and `@cold parse_uncommon_header` fallback — cutting `parse_header_block` IR by **47.3%** (`5,065` → `2,669` lines, smaller than `v0.2.2`'s `3,187`).
+  - Reverted `find_nl_dash_dash` from 128B `@inline(always)` (`929` lines) to a non-inlined 64B (`2x u8x32`) two-stage `'-'` → `'--'` → `'\n--'` scanner (`521` lines, `0` bounds traps) and added `bnd_last: u8` rejection alongside `bnd_first` on `ParseFrame` in `find_open_delimiter_at`.
+- **Leaf SIMD Base64 (`u16x16` + `u32x8` + 8-line batching) & compact `u8x16` Quoted-Printable (`transfer.blood`):**
+  - Replaced `i16x16.madd` (`7` insts) in `dec_b64_block32_std` with Blood stdlib's 3-instruction `u16x16` pair merge + `u32x8` `(w32 << 12) | (w32 >> 16)` using a caller-local non-escaping scratch buffer (`0` inner zero-init loops), batched 8×76-col CRLF lines (456 decoded bytes) per `.bitmask()` error check, and hoisted 76-col LF / 64-col PEM layouts out of `decode_base64_simd_runs` into `@cold decode_base64_simd_alt_lines` so the hot loop stays a pure leaf function (`1,363` → `819` lines, `0` inner-loop bounds traps). Removed `u8x16` tail constant-load overhead in favor of the 4-byte `B64_LUT` tail.
+  - Rewrote `decode_quoted_printable_checked` to a single compact `u8x16` SIMD load-scan-store loop with inline `=XX` / `=\r\n` cluster decoding (`972` → `506` lines, `0` bounds traps, eliminating 32-byte split-line over-stores on short accented runs), skipping `copy_from_slice` when `first_eq < 16`.
+- **Header parser fast-path fixes (`headers.blood`, `datetime.blood`):**
+  - Fixed `parse_content_type_bounded` single-parameter fast path so quoted values containing `=` (e.g. `boundary="----=_Part_..."`) stay on the fast path unless `=?` (RFC 2047) appears; guarded `skip_ct_cfws` inline and moved general multi-param/RFC 2231 handling to `@cold parse_content_type_general` (`1,872` → `956` lines).
+  - Added a direct inline single-word `=?UTF-8?B|Q?...?= <addr>` fast path, inline `trim_fws_range` guard on clean quoted names, byte-length capacity estimation (eliminating double `count_byte` scans), and single-exit `parse_address_list_general` bailout in `parse_address_list_bounded`.
+  - Added bracketed IP fast path and first-byte/length guards before TLS version/cipher checks in `eval_received_token` while keeping in-place `parse_received_into` (`0` 312-byte `Option<Received>` `sret`); split medium date parsing to `@cold parse_date_bytes_medium` (`1,526` → `585` lines, `0` traps).
+
+### Testing
+- Added `v0.2.4` regression tests covering 8-line batched Base64 decoding across 10-line CRLF/LF/64-col inputs + batch rollback on line 1 and line 9, `u8x16` Quoted-Printable with `first_eq < 16` vs `>= 16`, single-param `Content-Type` containing `=` (`boundary="----=_Part_..."`) vs `=?` RFC 2047 fallback, inline `=?UTF-8?B|Q?...?= <addr>` address parsing + multi-word fallback, and `Received` bracketed IP fast path.
+
 ## [0.2.3] - 2026-12-30
 
 ### Performance
