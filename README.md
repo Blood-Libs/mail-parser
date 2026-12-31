@@ -1,7 +1,7 @@
 # mail_parser (Blood)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/mail-parser@v0.2.1 --name mail_parser` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/mail-parser@v0.2.4 --name mail_parser` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Fault-tolerant RFC 5322 / MIME / Multipart email parser written in **Blood `v0.0.26`**, an independent idiomatic port of Rust's [`stalwartlabs/mail-parser`](https://github.com/stalwartlabs/mail-parser).
@@ -13,7 +13,7 @@ Fault-tolerant RFC 5322 / MIME / Multipart email parser written in **Blood `v0.0
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/mail-parser@v0.2.0 --name mail_parser
+blood pkg add github:Blood-Libs/mail-parser@v0.2.4 --name mail_parser
 ```
 
 Or declare it in `package.blood`:
@@ -26,7 +26,7 @@ Package {
     deps: [
         Dep {
             name: "mail_parser"
-            source: .Git { url: "https://github.com/Blood-Libs/mail-parser.git", tag: "v0.2.0" }
+            source: .Git { url: "https://github.com/Blood-Libs/mail-parser.git", tag: "v0.2.4" }
             caps: []
         }
     ]
@@ -151,25 +151,25 @@ pub fn route_headers_only(raw: [u8]) -> Option<str> {
 3. **Parser-only:** like `stalwartlabs/mail-parser`, does not build or serialize MIME messages.
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` / pkg `v0.2.1` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.4` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `stalwartlabs/mail-parser` 1.1.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`1339984523120199110`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `stalwartlabs/mail-parser` 1.1.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`1339984523120199110`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse 60 RFC 5322/MIME emails (571 KiB total: multipart/mixed + alternative, RFC 2047 B/Q headers, folding, Quoted-Printable, Base64 attachments) and decode bodies and attachments.
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 0.746 ms/call | 0.673 ms/call | Rust 1.11× faster |
-| **`v0.1.0` → `v0.2.1` speedup** | `2.299 ms` → **`0.746 ms`** | — | **3.08× faster** (2.66× in WASM) |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 2448 KiB | 2792 KiB | -12% |
-| **Native ELF binary** (stripped release) | 373.1 KiB | 702.0 KiB | -47% |
-| **Release build time** (cold) | 2.5s | 5.8s | 2.3× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 1.285 ms/call | 0.948 ms/call | Rust 1.36× faster |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 253.8 KiB / **94.1 KiB** | 401.8 KiB / 134.0 KiB | -30% gzip |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 181.3 KiB / **77.9 KiB** | 334.1 KiB / 121.0 KiB | -36% gzip |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=49 executed=49 passed=49 failed=0 skipped=0 refused=0` (2.76s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 0.645 ms/call | 0.664 ms/call | **Blood 1.03× faster** |
+| **`v0.1.0` → `v0.2.4` speedup** | `2.299 ms` → **`0.645 ms`** | — | **3.57× faster** (3.23× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2404 KiB | 2788 KiB | -14% |
+| **Native ELF binary** (stripped release) | 379.8 KiB | 702.0 KiB | -46% |
+| **Release build time** (cold) | 4.0s | 5.8s | 1.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.056 ms/call | 0.945 ms/call | Rust 1.12× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 268.4 KiB / **101.3 KiB** | 401.8 KiB / 134.0 KiB | -24% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 193.1 KiB / **83.6 KiB** | 334.1 KiB / 121.0 KiB | -31% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=59 executed=59 passed=59 failed=0 skipped=0 refused=0` (1.20s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Across `v0.2.0`→`v0.2.1`, SIMD Base64 (`std.enc.base64_decode_into`), single-pass streaming `Received` parsing, 256B LUT address/header scanners, straight-line RFC 5322 date parsing, and `@overflow(wrap)` delivered a **3.08× speedup** over `v0.1.0` (`2.299 ms` → `0.746 ms`), narrowing the gap to just **1.11×** natively while Rust `mail-parser` still leads **1.36×** in WASM32, with `0 unsafe`, -47% ELF, -36% `Oz` gzipped WASM, and -12% Peak RSS.
+> **Honest note:** Across `v0.2.0`→`v0.2.4`, SIMD Base64, `u8x16` Quoted-Printable (0 traps), single-pass streaming `Received` parsing, 256B LUT address/header scanners, straight-line RFC 5322 date parsing, and `@overflow(wrap)` delivered a **3.57× speedup** over `v0.1.0` (`2.299 ms` → `0.645 ms`), flipping the lead to **Blood 1.03× faster natively** while Rust `mail-parser` still leads **1.12×** in WASM32, with `0 unsafe`, -46% ELF, -31% `Oz` gzipped WASM, and -14% Peak RSS.
 <!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
