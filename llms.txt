@@ -1,0 +1,28 @@
+# mail-parser (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) fault-tolerant RFC 5322 / MIME / Multipart email parser
+
+- Version: v0.2.4
+- Package name: mail_parser
+- Install: `blood pkg add github:Blood-Libs/mail-parser@v0.2.4 --name mail_parser`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/mail-parser
+- Docs: https://blood-libs.github.io/mail-parser/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.645 ms vs Rust 0.664 ms (1.03x Rust/Blood)
+- WASM32: Blood 1.056 ms vs Rust 0.945 ms
+- Native ELF: Blood 379.8 KiB vs Rust 702.0 KiB (-46%)
+- Peak RSS: Blood 2404 KiB vs Rust 2788 KiB (-14%)
+
+## Modules (7 source files, 12782 LOC, 27 pub fn)
+- `charset.blood` (997 LOC, 1 pub fn, 0 pub types)
+- `datetime.blood` (931 LOC, 1 pub fn, 0 pub types)
+- `headers.blood` (3171 LOC, 12 pub fn, 0 pub types)
+- `html.blood` (495 LOC, 3 pub fn, 0 pub types)
+- `parser.blood` (2618 LOC, 2 pub fn, 5 pub types)
+- `transfer.blood` (1597 LOC, 8 pub fn, 0 pub types)
+- `types.blood` (819 LOC, 0 pub fn, 36 pub types)
